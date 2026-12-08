@@ -1,0 +1,6 @@
+{
+  "name": "KIENPLUS7979",
+  "description": "Hệ thống quản lý kho Blox Fruits, giá vốn FIFO, doanh thu, bill giao dịch và chat nội bộ cho công ty KIENPLUS7979.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

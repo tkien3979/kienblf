@@ -1,0 +1,130 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { WebSocketServer, WebSocket } from 'ws';
+import { initDatabase, UPLOADS_DIR } from './server/db.ts';
+import { verifyAuthToken, loadActiveUserById } from './server/auth.ts';
+import { registerApiRoutes } from './server/routes.ts';
+
+const PORT = 3000;
+
+initDatabase();
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+
+// Serve uploaded images safely
+app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+interface AuthedSocket extends WebSocket {
+  userId?: number;
+}
+
+const clientsByUser = new Map<number, Set<AuthedSocket>>();
+
+function broadcastEvent(event: string, payload: unknown, targetUserIds?: number[]) {
+  const message = JSON.stringify({ event, payload });
+  if (targetUserIds && targetUserIds.length > 0) {
+    const targetSet = new Set(targetUserIds);
+    for (const uid of targetSet) {
+      const sockets = clientsByUser.get(uid);
+      if (!sockets) continue;
+      for (const ws of sockets) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(message);
+        }
+      }
+    }
+    return;
+  }
+
+  for (const sockets of clientsByUser.values()) {
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(message);
+      }
+    }
+  }
+}
+
+server.on('upgrade', (request, socket, head) => {
+  const host = request.headers.host || 'localhost';
+  const url = new URL(request.url || '/', `http://${host}`);
+  if (url.pathname !== '/ws') {
+    socket.destroy();
+    return;
+  }
+
+  const token = url.searchParams.get('token') || '';
+  const payload = verifyAuthToken(token);
+  if (!payload) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  const user = loadActiveUserById(payload.uid);
+  if (!user) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    const authed = ws as AuthedSocket;
+    authed.userId = user.id;
+    wss.emit('connection', authed, request);
+  });
+});
+
+wss.on('connection', (ws: AuthedSocket) => {
+  const uid = ws.userId;
+  if (!uid) {
+    ws.close();
+    return;
+  }
+
+  if (!clientsByUser.has(uid)) {
+    clientsByUser.set(uid, new Set());
+  }
+  clientsByUser.get(uid)!.add(ws);
+
+  ws.send(JSON.stringify({ event: 'ws:ready', payload: { userId: uid } }));
+
+  ws.on('close', () => {
+    const set = clientsByUser.get(uid);
+    if (set) {
+      set.delete(ws);
+      if (set.size === 0) clientsByUser.delete(uid);
+    }
+  });
+});
+
+registerApiRoutes(app, broadcastEvent);
+
+// Mount Vite middleware in dev, or serve static dist in production
+const distDir = path.resolve(process.cwd(), 'dist');
+const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
+
+if (isProd) {
+  app.use(express.static(distDir));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+} else {
+  const { createServer: createViteServer } = await import('vite');
+  const vite = await createViteServer({
+    server: { middlewareMode: true },
+    appType: 'spa',
+  });
+  app.use(vite.middlewares);
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`KIENPLUS7979 server listening on http://0.0.0.0:${PORT}`);
+});

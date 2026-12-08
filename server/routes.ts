@@ -1,0 +1,1556 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Express, Request, Response } from 'express';
+import multer from 'multer';
+import {
+  UPLOADS_DIR,
+  addAuditLog,
+  addSystemNotification,
+  db,
+  ensureGroupChatMembership,
+  hashPassword,
+  nowIso,
+  toVnDate,
+  verifyPassword,
+} from './db.ts';
+import {
+  type AuthRequest,
+  loadActiveUserById,
+  requireAdmin,
+  requireAuth,
+  signAuthToken,
+} from './auth.ts';
+import {
+  executeAdjustmentTransaction,
+  executeExportTransaction,
+  executeImportTransaction,
+  executeTransferTransaction,
+} from './inventoryService.ts';
+import { computeAnalyticsDashboard } from './analyticsService.ts';
+
+export type RealtimeBroadcaster = (
+  event: string,
+  payload: unknown,
+  targetUserIds?: number[]
+) => void;
+
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const ALLOWED_UPLOAD_CATS = new Set(['fruits', 'bills', 'chat', 'avatars']);
+
+const storage = multer.diskStorage({
+  destination: (req, _file, cb) => {
+    const rawCat = String(req.query.category || 'fruits').toLowerCase();
+    const category = ALLOWED_UPLOAD_CATS.has(rawCat) ? rawCat : 'fruits';
+    const targetDir = path.resolve(UPLOADS_DIR, category);
+    if (!targetDir.startsWith(UPLOADS_DIR + path.sep)) {
+      cb(new Error('Invalid upload directory'), targetDir);
+      return;
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    cb(null, targetDir);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const safeExt = ALLOWED_IMAGE_EXTS.has(ext) ? ext : '.png';
+    cb(null, `${crypto.randomUUID()}${safeExt}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const okMime = /^image\/(png|jpe?g|webp)$/i.test(file.mimetype);
+    if (!ALLOWED_IMAGE_EXTS.has(ext) || !okMime) {
+      cb(new Error('Chỉ chấp nhận ảnh PNG, JPG, JPEG hoặc WEBP (tối đa 10MB).'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function hasEnvAdminPasscode(): boolean {
+  return Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+}
+
+export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) {
+  // ===========================================================================
+  // 1. AUTHENTICATION & FIRST-RUN ADMIN CLAIM
+  // ===========================================================================
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const adminRow = db
+      .prepare(`SELECT id, username, display_name FROM users WHERE role = 'admin' LIMIT 1`)
+      .get() as { id: number; username: string; display_name: string } | undefined;
+
+    const settingsRows = db
+      .prepare(`SELECT key, value FROM site_settings`)
+      .all() as Array<{ key: string; value: string }>;
+    const settings: Record<string, string> = {};
+    for (const r of settingsRows) settings[r.key] = r.value;
+
+    const envOverrideActive = hasEnvAdminPasscode();
+    res.json({
+      needsAdminSetup: !adminRow && !envOverrideActive,
+      envOverrideActive,
+      adminUsernameHint: adminRow?.username || 'admin',
+      companyName: settings.company_name || 'KIENPLUS7979',
+      companyNotice: settings.company_notice || '',
+    });
+  });
+
+  app.post('/api/auth/claim-admin', (req: Request, res: Response) => {
+    try {
+      if (hasEnvAdminPasscode()) {
+        res.status(403).json({ error: 'Hệ thống đã cấu hình ADMIN_PASSCODE trên máy chủ.' });
+        return;
+      }
+
+      const username = String(req.body?.username || 'admin').trim().toLowerCase();
+      const displayName = String(req.body?.displayName || 'Admin KIEN').trim();
+      const password = String(req.body?.password || '');
+
+      if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+        res.status(400).json({ error: 'Tên đăng nhập Admin chỉ gồm chữ thường, số, . _ - (3-32 ký tự).' });
+        return;
+      }
+      if (displayName.length < 2 || displayName.length > 50) {
+        res.status(400).json({ error: 'Tên hiển thị phải từ 2 đến 50 ký tự.' });
+        return;
+      }
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Mật khẩu Admin phải tối thiểu 6 ký tự.' });
+        return;
+      }
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const existingAdmin = db
+          .prepare(`SELECT id FROM users WHERE role = 'admin' LIMIT 1`)
+          .get() as { id: number } | undefined;
+        if (existingAdmin) {
+          db.exec('ROLLBACK');
+          res.status(409).json({ error: 'Tài khoản ADMIN duy nhất đã được thiết lập trước đó.' });
+          return;
+        }
+
+        const hash = hashPassword(password);
+        const now = nowIso();
+        const info = db
+          .prepare(
+            `INSERT INTO users (username, display_name, password_hash, role, status, created_at, updated_at)
+             VALUES (?, ?, ?, 'admin', 'active', ?, ?)`
+          )
+          .run(username, displayName, hash, now, now);
+
+        const adminId = Number(info.lastInsertRowid);
+        ensureGroupChatMembership(adminId);
+
+        // Create default main warehouse for Admin
+        db.prepare(
+          `INSERT INTO warehouses (name, owner_user_id, description, status, created_at, updated_at)
+           VALUES (?, ?, 'Kho chính của Admin', 'active', ?, ?)`
+        ).run(`Kho ${displayName}`, adminId, now, now);
+
+        addAuditLog(adminId, 'CLAIM_ADMIN', 'user', adminId, `Khởi tạo tài khoản ADMIN duy nhất (${username})`);
+        db.exec('COMMIT');
+
+        const user = loadActiveUserById(adminId);
+        const token = signAuthToken(adminId, 'admin');
+        res.json({ token, user });
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi khởi tạo Admin.' });
+    }
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    try {
+      const username = String(req.body?.username || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+
+      if (!username || !password) {
+        res.status(400).json({ error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.' });
+        return;
+      }
+
+      let userRow = db
+        .prepare(
+          `SELECT id, username, display_name, password_hash, role, status
+           FROM users WHERE username = ? LIMIT 1`
+        )
+        .get(username) as
+        | {
+            id: number;
+            username: string;
+            display_name: string;
+            password_hash: string;
+            role: 'admin' | 'staff';
+            status: 'active' | 'locked';
+          }
+        | undefined;
+
+      // Support process.env.ADMIN_PASSCODE override cleanly
+      const envAdminPass = process.env.ADMIN_PASSCODE?.trim();
+      if (envAdminPass && (username === 'admin' || userRow?.role === 'admin')) {
+        const expectedBuf = Buffer.from(envAdminPass);
+        const providedBuf = Buffer.from(password);
+        const matchesEnv =
+          expectedBuf.length === providedBuf.length &&
+          crypto.timingSafeEqual(expectedBuf, providedBuf);
+
+        if (matchesEnv) {
+          if (!userRow) {
+            const existingAdmin = db
+              .prepare(`SELECT id FROM users WHERE role = 'admin' LIMIT 1`)
+              .get() as { id: number } | undefined;
+            if (!existingAdmin) {
+              const now = nowIso();
+              const info = db
+                .prepare(
+                  `INSERT INTO users (username, display_name, password_hash, role, status, created_at, updated_at)
+                   VALUES ('admin', 'Admin KIEN', ?, 'admin', 'active', ?, ?)`
+                )
+                .run(hashPassword(envAdminPass), now, now);
+              const newAdminId = Number(info.lastInsertRowid);
+              ensureGroupChatMembership(newAdminId);
+              db.prepare(
+                `INSERT INTO warehouses (name, owner_user_id, description, status, created_at, updated_at)
+                 VALUES ('Kho Admin KIEN', ?, 'Kho chính của Admin', 'active', ?, ?)`
+              ).run(newAdminId, now, now);
+              userRow = {
+                id: newAdminId,
+                username: 'admin',
+                display_name: 'Admin KIEN',
+                password_hash: '',
+                role: 'admin',
+                status: 'active',
+              };
+            }
+          }
+          if (userRow && userRow.role === 'admin') {
+            if (userRow.status === 'locked') {
+              res.status(403).json({ error: 'Tài khoản này đang bị khóa.' });
+              return;
+            }
+            const user = loadActiveUserById(userRow.id);
+            const token = signAuthToken(userRow.id, 'admin');
+            res.json({ token, user });
+            return;
+          }
+        } else if (userRow?.role === 'admin') {
+          // Env passcode is active and overrides fallback hash
+          res.status(401).json({ error: 'Sai tên đăng nhập hoặc mật khẩu.' });
+          return;
+        }
+      }
+
+      if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+        res.status(401).json({ error: 'Sai tên đăng nhập hoặc mật khẩu.' });
+        return;
+      }
+
+      if (userRow.status === 'locked') {
+        res.status(403).json({ error: 'Tài khoản của bạn đã bị ADMIN khóa. Vui lòng liên hệ ADMIN.' });
+        return;
+      }
+
+      ensureGroupChatMembership(userRow.id);
+      const user = loadActiveUserById(userRow.id);
+      const token = signAuthToken(userRow.id, userRow.role);
+      res.json({ token, user });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi đăng nhập.' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthRequest, res: Response) => {
+    res.json({ user: req.user });
+  });
+
+  // ===========================================================================
+  // 2. FILE UPLOAD (REAL LOCAL STORAGE WITH PATH PROTECTION)
+  // ===========================================================================
+  app.post('/api/upload', requireAuth, (req: AuthRequest, res: Response) => {
+    const rawCat = String(req.query.category || 'fruits').toLowerCase();
+    // Staff can upload only chat images or their own avatar; only ADMIN uploads fruit/bill images
+    if ((rawCat === 'fruits' || rawCat === 'bills') && req.user?.role !== 'admin') {
+      res.status(403).json({ error: 'Chỉ ADMIN mới có quyền tải lên ảnh sản phẩm hoặc bill.' });
+      return;
+    }
+
+    upload.single('file')(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Lỗi tải ảnh lên.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp hình ảnh.' });
+        return;
+      }
+      const safeCat = ALLOWED_UPLOAD_CATS.has(rawCat) ? rawCat : 'fruits';
+      const url = `/uploads/${safeCat}/${req.file.filename}`;
+      res.json({
+        url,
+        originalFilename: req.file.originalname,
+        size: req.file.size,
+      });
+    });
+  });
+
+  // ===========================================================================
+  // 3. KHO TỔNG & KHO NHÂN VIÊN (STRICT COST STRIPPING FOR STAFF)
+  // ===========================================================================
+  app.get('/api/overview/master', requireAuth, (req: AuthRequest, res: Response) => {
+    const isAdmin = req.user?.role === 'admin';
+
+    const warehouses = db
+      .prepare(
+        `SELECT
+           w.id, w.name, w.owner_user_id AS ownerUserId,
+           u.display_name AS ownerDisplayName, u.username AS ownerUsername, u.role AS ownerRole,
+           w.description, w.status, w.created_at AS createdAt,
+           COALESCE(SUM(wi.quantity), 0) AS totalQuantity,
+           COALESCE(SUM(CASE WHEN f.product_type = 'normal' THEN wi.quantity ELSE 0 END), 0) AS normalQuantity,
+           COALESCE(SUM(CASE WHEN f.product_type = 'skin' THEN wi.quantity ELSE 0 END), 0) AS skinQuantity
+         FROM warehouses w
+         JOIN users u ON u.id = w.owner_user_id
+         LEFT JOIN warehouse_inventory wi ON wi.warehouse_id = w.id
+         LEFT JOIN fruits f ON f.id = wi.fruit_id
+         WHERE w.status = 'active'
+         GROUP BY w.id
+         ORDER BY w.id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    if (isAdmin) {
+      for (const w of warehouses) {
+        const valRow = db
+          .prepare(
+            `SELECT COALESCE(SUM(remaining_quantity * unit_cost), 0) AS cap
+             FROM inventory_batches WHERE warehouse_id = ? AND remaining_quantity > 0`
+          )
+          .get(Number(w.id)) as { cap: number };
+        w.totalInventoryValue = valRow.cap;
+      }
+    }
+
+    const statusFilter = isAdmin ? `1=1` : `f.status = 'active'`;
+    const products = db
+      .prepare(
+        `SELECT
+           f.id, f.sku, f.name, f.product_type AS productType,
+           f.base_fruit_id AS baseFruitId, bf.name AS baseFruitName,
+           f.skin_name AS skinName, f.image_url AS imageUrl,
+           f.description, f.sale_price AS salePrice,
+           ${isAdmin ? 'f.default_cost_price AS defaultCostPrice,' : ''}
+           f.status, f.created_at AS createdAt, f.updated_at AS updatedAt,
+           COALESCE(SUM(CASE WHEN w.status = 'active' THEN wi.quantity ELSE 0 END), 0) AS totalQuantity
+         FROM fruits f
+         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id
+         LEFT JOIN warehouse_inventory wi ON wi.fruit_id = f.id
+         LEFT JOIN warehouses w ON w.id = wi.warehouse_id
+         WHERE ${statusFilter}
+         GROUP BY f.id
+         ORDER BY f.product_type ASC, totalQuantity DESC, f.name ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    // Allocation per warehouse for every product
+    const allocRows = db
+      .prepare(
+        `SELECT
+           wi.fruit_id AS fruitId,
+           wi.warehouse_id AS warehouseId,
+           w.name AS warehouseName,
+           u.display_name AS ownerDisplayName,
+           u.role AS ownerRole,
+           wi.quantity
+         FROM warehouse_inventory wi
+         JOIN warehouses w ON w.id = wi.warehouse_id AND w.status = 'active'
+         JOIN users u ON u.id = w.owner_user_id
+         WHERE wi.quantity > 0
+         ORDER BY wi.quantity DESC, w.id ASC`
+      )
+      .all() as Array<{
+      fruitId: number;
+      warehouseId: number;
+      warehouseName: string;
+      ownerDisplayName: string;
+      quantity: number;
+    }>;
+
+    const totalStockQty = warehouses.reduce((s, w) => s + Number(w.totalQuantity || 0), 0);
+    const totalNormalQty = warehouses.reduce((s, w) => s + Number(w.normalQuantity || 0), 0);
+    const totalSkinQty = warehouses.reduce((s, w) => s + Number(w.skinQuantity || 0), 0);
+    const totalCapital = isAdmin
+      ? warehouses.reduce((s, w) => s + Number(w.totalInventoryValue || 0), 0)
+      : undefined;
+
+    res.json({
+      summary: {
+        totalStockQty,
+        totalNormalQty,
+        totalSkinQty,
+        totalWarehouses: warehouses.length,
+        ...(isAdmin ? { totalInventoryCapital: totalCapital } : {}),
+      },
+      warehouses,
+      products,
+      allocations: allocRows,
+    });
+  });
+
+  app.get('/api/warehouses', requireAuth, (req: AuthRequest, res: Response) => {
+    const isAdmin = req.user?.role === 'admin';
+    const rows = db
+      .prepare(
+        `SELECT
+           w.id, w.name, w.owner_user_id AS ownerUserId,
+           u.display_name AS ownerDisplayName, u.username AS ownerUsername, u.role AS ownerRole,
+           w.description, w.status, w.created_at AS createdAt,
+           COALESCE(SUM(wi.quantity), 0) AS totalQuantity,
+           COALESCE(SUM(CASE WHEN f.product_type = 'normal' THEN wi.quantity ELSE 0 END), 0) AS normalQuantity,
+           COALESCE(SUM(CASE WHEN f.product_type = 'skin' THEN wi.quantity ELSE 0 END), 0) AS skinQuantity
+         FROM warehouses w
+         JOIN users u ON u.id = w.owner_user_id
+         LEFT JOIN warehouse_inventory wi ON wi.warehouse_id = w.id
+         LEFT JOIN fruits f ON f.id = wi.fruit_id
+         GROUP BY w.id
+         ORDER BY w.status ASC, w.id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    if (isAdmin) {
+      for (const w of rows) {
+        const cap = db
+          .prepare(
+            `SELECT COALESCE(SUM(remaining_quantity * unit_cost), 0) AS val
+             FROM inventory_batches WHERE warehouse_id = ? AND remaining_quantity > 0`
+          )
+          .get(Number(w.id)) as { val: number };
+        w.totalInventoryValue = cap.val;
+      }
+    }
+
+    res.json({ warehouses: rows });
+  });
+
+  app.post('/api/warehouses', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const ownerUserId = Number(req.body?.ownerUserId);
+      const description = String(req.body?.description || '').trim();
+
+      if (name.length < 2 || name.length > 80) {
+        res.status(400).json({ error: 'Tên kho phải từ 2 đến 80 ký tự.' });
+        return;
+      }
+      const owner = db
+        .prepare(`SELECT id, display_name FROM users WHERE id = ?`)
+        .get(ownerUserId) as { id: number; display_name: string } | undefined;
+      if (!owner) {
+        res.status(400).json({ error: 'Chủ sở hữu kho không tồn tại.' });
+        return;
+      }
+
+      const now = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO warehouses (name, owner_user_id, description, status, created_at, updated_at)
+           VALUES (?, ?, ?, 'active', ?, ?)`
+        )
+        .run(name, ownerUserId, description, now, now);
+
+      const newId = Number(info.lastInsertRowid);
+      addAuditLog(req.user!.id, 'CREATE_WAREHOUSE', 'warehouse', newId, `Tạo kho "${name}" cho ${owner.display_name}`);
+      broadcast('inventory:updated', { warehouseId: newId });
+      res.status(201).json({ id: newId });
+    } catch (err: unknown) {
+      const msg = err instanceof Error && err.message.includes('UNIQUE') ? 'Tên kho đã tồn tại.' : 'Không thể tạo kho.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/warehouses/:id', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare(`SELECT id FROM warehouses WHERE id = ?`).get(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy kho.' });
+      return;
+    }
+    const name = req.body?.name !== undefined ? String(req.body.name).trim() : undefined;
+    const ownerUserId = req.body?.ownerUserId !== undefined ? Number(req.body.ownerUserId) : undefined;
+    const description = req.body?.description !== undefined ? String(req.body.description).trim() : undefined;
+    const status = req.body?.status === 'inactive' || req.body?.status === 'active' ? req.body.status : undefined;
+
+    try {
+      db.prepare(
+        `UPDATE warehouses SET
+           name = COALESCE(?, name),
+           owner_user_id = COALESCE(?, owner_user_id),
+           description = COALESCE(?, description),
+           status = COALESCE(?, status),
+           updated_at = ?
+         WHERE id = ?`
+      ).run(name || null, ownerUserId || null, description ?? null, status || null, nowIso(), id);
+
+      addAuditLog(req.user!.id, 'UPDATE_WAREHOUSE', 'warehouse', id, `Cập nhật thông tin kho #${id}`);
+      broadcast('inventory:updated', { warehouseId: id });
+      res.json({ ok: true });
+    } catch {
+      res.status(400).json({ error: 'Tên kho bị trùng hoặc dữ liệu không hợp lệ.' });
+    }
+  });
+
+  app.get('/api/warehouses/:id/stock', requireAuth, (req: AuthRequest, res: Response) => {
+    const warehouseId = Number(req.params.id);
+    const isAdmin = req.user?.role === 'admin';
+
+    const wh = db
+      .prepare(
+        `SELECT w.id, w.name, u.display_name AS ownerDisplayName, w.description, w.status
+         FROM warehouses w JOIN users u ON u.id = w.owner_user_id
+         WHERE w.id = ?`
+      )
+      .get(warehouseId) as Record<string, unknown> | undefined;
+
+    if (!wh) {
+      res.status(404).json({ error: 'Kho không tồn tại.' });
+      return;
+    }
+
+    const items = db
+      .prepare(
+        `SELECT
+           wi.warehouse_id AS warehouseId,
+           w.name AS warehouseName,
+           u.display_name AS ownerDisplayName,
+           u.role AS ownerRole,
+           f.id AS fruitId,
+           f.sku,
+           f.name AS fruitName,
+           f.product_type AS productType,
+           f.base_fruit_id AS baseFruitId,
+           bf.name AS baseFruitName,
+           f.skin_name AS skinName,
+           f.image_url AS imageUrl,
+           f.description,
+           f.sale_price AS salePrice,
+           ${isAdmin ? 'f.default_cost_price AS defaultCostPrice,' : ''}
+           wi.quantity,
+           f.status,
+           wi.updated_at AS updatedAt
+         FROM warehouse_inventory wi
+         JOIN warehouses w ON w.id = wi.warehouse_id
+         JOIN users u ON u.id = w.owner_user_id
+         JOIN fruits f ON f.id = wi.fruit_id
+         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id
+         WHERE wi.warehouse_id = ? AND wi.quantity > 0
+           ${isAdmin ? '' : "AND f.status = 'active'"}
+         ORDER BY f.product_type ASC, wi.quantity DESC, f.name ASC`
+      )
+      .all(warehouseId) as Array<Record<string, unknown>>;
+
+    if (isAdmin) {
+      for (const item of items) {
+        const batchCap = db
+          .prepare(
+            `SELECT COALESCE(SUM(remaining_quantity * unit_cost), 0) AS val
+             FROM inventory_batches
+             WHERE warehouse_id = ? AND fruit_id = ? AND remaining_quantity > 0`
+          )
+          .get(warehouseId, Number(item.fruitId)) as { val: number };
+        item.fifoInventoryCost = batchCap.val;
+      }
+    }
+
+    res.json({ warehouse: wh, items });
+  });
+
+  // ===========================================================================
+  // 4. DANH MỤC TRÁI THƯỜNG & SKIN TRÁI (ADMIN MANAGES, STAFF READS WITHOUT COST)
+  // ===========================================================================
+  app.get('/api/fruits', requireAuth, (req: AuthRequest, res: Response) => {
+    const isAdmin = req.user?.role === 'admin';
+    const typeFilter = req.query.type === 'normal' || req.query.type === 'skin' ? req.query.type : null;
+
+    const rows = db
+      .prepare(
+        `SELECT
+           f.id, f.sku, f.name, f.product_type AS productType,
+           f.base_fruit_id AS baseFruitId, bf.name AS baseFruitName,
+           f.skin_name AS skinName, f.image_url AS imageUrl,
+           f.description, f.sale_price AS salePrice,
+           ${isAdmin ? 'f.default_cost_price AS defaultCostPrice,' : ''}
+           f.status, f.created_at AS createdAt, f.updated_at AS updatedAt,
+           COALESCE(SUM(CASE WHEN w.status = 'active' THEN wi.quantity ELSE 0 END), 0) AS totalQuantity
+         FROM fruits f
+         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id
+         LEFT JOIN warehouse_inventory wi ON wi.fruit_id = f.id
+         LEFT JOIN warehouses w ON w.id = wi.warehouse_id
+         WHERE 1=1
+           ${isAdmin ? '' : "AND f.status = 'active'"}
+           ${typeFilter ? 'AND f.product_type = ?' : ''}
+         GROUP BY f.id
+         ORDER BY f.created_at DESC, f.id DESC`
+      )
+      .all(...(typeFilter ? [typeFilter] : []));
+
+    res.json({ fruits: rows });
+  });
+
+  app.post('/api/fruits', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const name = String(req.body?.name || '').trim();
+      const productType = req.body?.productType === 'skin' ? 'skin' : 'normal';
+      const baseFruitId = req.body?.baseFruitId ? Number(req.body.baseFruitId) : null;
+      const skinName = req.body?.skinName ? String(req.body.skinName).trim() : null;
+      const imageUrl = req.body?.imageUrl ? String(req.body.imageUrl).trim() : null;
+      const description = String(req.body?.description || '').trim();
+      const defaultCostPrice = Number(req.body?.defaultCostPrice ?? 0);
+      const salePrice = Number(req.body?.salePrice ?? 0);
+      const status = req.body?.status === 'hidden' ? 'hidden' : 'active';
+
+      if (name.length < 1 || name.length > 100) {
+        res.status(400).json({ error: 'Tên sản phẩm không hợp lệ.' });
+        return;
+      }
+      if (productType === 'skin' && !skinName) {
+        res.status(400).json({ error: 'Sản phẩm Skin trái cần có tên Skin.' });
+        return;
+      }
+      if (!Number.isFinite(defaultCostPrice) || defaultCostPrice < 0) {
+        res.status(400).json({ error: 'Giá nhập mặc định không hợp lệ.' });
+        return;
+      }
+      if (!Number.isFinite(salePrice) || salePrice < 0) {
+        res.status(400).json({ error: 'Giá bán không hợp lệ.' });
+        return;
+      }
+
+      const prefix = productType === 'skin' ? 'SKN' : 'FRT';
+      const countRow = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM fruits WHERE product_type = ?`)
+        .get(productType) as { cnt: number };
+      const sku = `${prefix}-${String((countRow?.cnt ?? 0) + 1).padStart(4, '0')}`;
+      const now = nowIso();
+
+      const info = db
+        .prepare(
+          `INSERT INTO fruits (
+             sku, name, product_type, base_fruit_id, skin_name, image_url,
+             description, default_cost_price, sale_price, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          sku,
+          name,
+          productType,
+          baseFruitId,
+          skinName,
+          imageUrl,
+          description,
+          defaultCostPrice,
+          salePrice,
+          status,
+          now,
+          now
+        );
+
+      const newId = Number(info.lastInsertRowid);
+      const displayLabel = productType === 'skin' && skinName ? `${name} (${skinName})` : name;
+      addAuditLog(req.user!.id, 'CREATE_PRODUCT', 'fruit', sku, `Thêm sản phẩm mới: ${displayLabel}`);
+
+      const notifId = addSystemNotification(
+        req.user!.id,
+        '🆕 DANH MỤC MỚI ĐÃ ĐƯỢC CẬP NHẬT',
+        `Sản phẩm ${productType === 'skin' ? 'Skin' : 'Trái'} mới: ${displayLabel} (${sku}) đã được thêm vào hệ thống.`,
+        'catalog'
+      );
+
+      broadcast('notification:new', { id: notifId, title: '🆕 DANH MỤC MỚI ĐÃ ĐƯỢC CẬP NHẬT' });
+      broadcast('catalog:updated', { fruitId: newId });
+
+      res.status(201).json({ id: newId, sku });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi thêm sản phẩm.' });
+    }
+  });
+
+  app.patch('/api/fruits/:id', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare(`SELECT id, sku, name FROM fruits WHERE id = ?`).get(id) as
+      | { id: number; sku: string; name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Không tìm thấy sản phẩm.' });
+      return;
+    }
+
+    const name = req.body?.name !== undefined ? String(req.body.name).trim() : null;
+    const skinName = req.body?.skinName !== undefined ? String(req.body.skinName).trim() : undefined;
+    const baseFruitId = req.body?.baseFruitId !== undefined ? (req.body.baseFruitId ? Number(req.body.baseFruitId) : null) : undefined;
+    const imageUrl = req.body?.imageUrl !== undefined ? (req.body.imageUrl ? String(req.body.imageUrl).trim() : null) : undefined;
+    const description = req.body?.description !== undefined ? String(req.body.description).trim() : null;
+    const defaultCostPrice = req.body?.defaultCostPrice !== undefined ? Number(req.body.defaultCostPrice) : null;
+    const salePrice = req.body?.salePrice !== undefined ? Number(req.body.salePrice) : null;
+    const status = req.body?.status === 'active' || req.body?.status === 'hidden' ? req.body.status : null;
+
+    db.prepare(
+      `UPDATE fruits SET
+         name = COALESCE(?, name),
+         skin_name = CASE WHEN ? THEN ? ELSE skin_name END,
+         base_fruit_id = CASE WHEN ? THEN ? ELSE base_fruit_id END,
+         image_url = CASE WHEN ? THEN ? ELSE image_url END,
+         description = COALESCE(?, description),
+         default_cost_price = COALESCE(?, default_cost_price),
+         sale_price = COALESCE(?, sale_price),
+         status = COALESCE(?, status),
+         updated_at = ?
+       WHERE id = ?`
+    ).run(
+      name,
+      skinName !== undefined ? 1 : 0,
+      skinName ?? null,
+      baseFruitId !== undefined ? 1 : 0,
+      baseFruitId ?? null,
+      imageUrl !== undefined ? 1 : 0,
+      imageUrl ?? null,
+      description,
+      defaultCostPrice,
+      salePrice,
+      status,
+      nowIso(),
+      id
+    );
+
+    addAuditLog(req.user!.id, 'UPDATE_PRODUCT', 'fruit', existing.sku, `Cập nhật sản phẩm ${name || existing.name}`);
+    broadcast('catalog:updated', { fruitId: id });
+    res.json({ ok: true });
+  });
+
+  // ===========================================================================
+  // 5. GIAO DỊCH NHẬP / XUẤT / CHUYỂN KHO / ĐIỀU CHỈNH (ADMIN ONLY!)
+  // ===========================================================================
+  app.get('/api/transactions', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const typeFilter = req.query.type ? String(req.query.type) : null;
+    const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
+    const staffId = req.query.staffId ? Number(req.query.staffId) : null;
+    const startDate = req.query.startDate ? String(req.query.startDate) : null;
+    const endDate = req.query.endDate ? String(req.query.endDate) : null;
+    const search = req.query.search ? String(req.query.search).trim() : null;
+
+    const whereClauses: string[] = ['1=1'];
+    const params: Array<string | number> = [];
+
+    if (typeFilter && ['import', 'export', 'transfer', 'adjustment'].includes(typeFilter)) {
+      whereClauses.push('t.type = ?');
+      params.push(typeFilter);
+    }
+    if (warehouseId) {
+      whereClauses.push('(t.source_warehouse_id = ? OR t.target_warehouse_id = ?)');
+      params.push(warehouseId, warehouseId);
+    }
+    if (staffId) {
+      whereClauses.push('t.performed_by_user_id = ?');
+      params.push(staffId);
+    }
+    if (startDate) {
+      whereClauses.push('t.vn_date >= ?');
+      params.push(startDate);
+    }
+    if (endDate) {
+      whereClauses.push('t.vn_date <= ?');
+      params.push(endDate);
+    }
+    if (search) {
+      whereClauses.push('(t.code LIKE ? OR t.note LIKE ?)');
+      params.push(`%${search}%`, `%${search}%`);
+    }
+
+    const txRows = db
+      .prepare(
+        `SELECT
+           t.id, t.code, t.type,
+           t.source_warehouse_id AS sourceWarehouseId, sw.name AS sourceWarehouseName,
+           t.target_warehouse_id AS targetWarehouseId, tw.name AS targetWarehouseName,
+           t.performed_by_user_id AS performedByUserId, pu.display_name AS performedByName, pu.role AS performedByRole,
+           t.created_by_user_id AS createdByUserId, cu.display_name AS createdByName,
+           t.total_quantity AS totalQuantity,
+           t.total_revenue AS totalRevenue,
+           t.total_cost AS totalCost,
+           t.total_profit AS totalProfit,
+           t.transaction_date AS transactionDate,
+           t.vn_date AS vnDate,
+           t.note, t.created_at AS createdAt
+         FROM transactions t
+         LEFT JOIN warehouses sw ON sw.id = t.source_warehouse_id
+         LEFT JOIN warehouses tw ON tw.id = t.target_warehouse_id
+         JOIN users pu ON pu.id = t.performed_by_user_id
+         JOIN users cu ON cu.id = t.created_by_user_id
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY t.transaction_date DESC, t.id DESC
+         LIMIT 200`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const itemStmt = db.prepare(
+      `SELECT
+         ti.id, ti.fruit_id AS fruitId, f.sku, f.name AS fruitName,
+         f.product_type AS productType, f.skin_name AS skinName, f.image_url AS imageUrl,
+         ti.quantity, ti.unit_cost AS unitCost, ti.unit_sale_price AS unitSalePrice,
+         ti.line_revenue AS lineRevenue, ti.line_cost AS lineCost, ti.line_profit AS lineProfit
+       FROM transaction_items ti
+       JOIN fruits f ON f.id = ti.fruit_id
+       WHERE ti.transaction_id = ?`
+    );
+
+    const billStmt = db.prepare(
+      `SELECT id, transaction_id AS transactionId, image_url AS imageUrl, original_filename AS originalFilename, note, created_at AS createdAt
+       FROM transaction_bills WHERE transaction_id = ?`
+    );
+
+    const transactions = txRows.map((tx) => ({
+      ...tx,
+      items: itemStmt.all(Number(tx.id)),
+      bills: billStmt.all(Number(tx.id)),
+    }));
+
+    res.json({ transactions });
+  });
+
+  app.post('/api/transactions/import', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const result = executeImportTransaction({
+        targetWarehouseId: Number(req.body?.targetWarehouseId),
+        fruitId: Number(req.body?.fruitId),
+        quantity: Number(req.body?.quantity),
+        unitCost: Number(req.body?.unitCost),
+        performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
+        createdByUserId: req.user!.id,
+        transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
+        note: req.body?.note ? String(req.body.note) : '',
+        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
+        idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
+      });
+      broadcast('inventory:updated', { transactionId: result.transactionId });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lỗi nhập kho.' });
+    }
+  });
+
+  app.post('/api/transactions/export', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const result = executeExportTransaction({
+        sourceWarehouseId: Number(req.body?.sourceWarehouseId),
+        fruitId: Number(req.body?.fruitId),
+        quantity: Number(req.body?.quantity),
+        unitSalePrice: Number(req.body?.unitSalePrice),
+        performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
+        createdByUserId: req.user!.id,
+        transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
+        note: req.body?.note ? String(req.body.note) : '',
+        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
+        idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
+      });
+      broadcast('inventory:updated', { transactionId: result.transactionId });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lỗi xuất kho.' });
+    }
+  });
+
+  app.post('/api/transactions/transfer', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const result = executeTransferTransaction({
+        sourceWarehouseId: Number(req.body?.sourceWarehouseId),
+        targetWarehouseId: Number(req.body?.targetWarehouseId),
+        fruitId: Number(req.body?.fruitId),
+        quantity: Number(req.body?.quantity),
+        performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
+        createdByUserId: req.user!.id,
+        transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
+        note: req.body?.note ? String(req.body.note) : '',
+        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
+        idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
+      });
+      broadcast('inventory:updated', { transactionId: result.transactionId });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lỗi chuyển kho.' });
+    }
+  });
+
+  app.post('/api/transactions/adjustment', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const result = executeAdjustmentTransaction({
+        warehouseId: Number(req.body?.warehouseId),
+        fruitId: Number(req.body?.fruitId),
+        deltaQuantity: Number(req.body?.deltaQuantity),
+        unitCost: req.body?.unitCost !== undefined ? Number(req.body.unitCost) : undefined,
+        performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
+        createdByUserId: req.user!.id,
+        transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
+        note: String(req.body?.note || ''),
+        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
+        idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
+      });
+      broadcast('inventory:updated', { transactionId: result.transactionId });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lỗi điều chỉnh kho.' });
+    }
+  });
+
+  // ===========================================================================
+  // 6. BILL GIAO DỊCH (ADMIN ONLY, IMMUTABLE HISTORY)
+  // ===========================================================================
+  app.get('/api/bills', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const search = req.query.search ? String(req.query.search).trim() : null;
+    const typeFilter = req.query.type ? String(req.query.type) : null;
+    const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
+    const staffId = req.query.staffId ? Number(req.query.staffId) : null;
+    const vnDate = req.query.date ? String(req.query.date) : null;
+
+    const where: string[] = ['1=1'];
+    const params: Array<string | number> = [];
+
+    if (search) {
+      where.push('(t.code LIKE ? OR f.name LIKE ? OR b.note LIKE ?)');
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    }
+    if (typeFilter && ['import', 'export', 'transfer', 'adjustment'].includes(typeFilter)) {
+      where.push('t.type = ?');
+      params.push(typeFilter);
+    }
+    if (warehouseId) {
+      where.push('(t.source_warehouse_id = ? OR t.target_warehouse_id = ?)');
+      params.push(warehouseId, warehouseId);
+    }
+    if (staffId) {
+      where.push('t.performed_by_user_id = ?');
+      params.push(staffId);
+    }
+    if (vnDate) {
+      where.push('t.vn_date = ?');
+      params.push(vnDate);
+    }
+
+    const bills = db
+      .prepare(
+        `SELECT
+           b.id,
+           b.transaction_id AS transactionId,
+           t.code AS transactionCode,
+           t.type AS transactionType,
+           t.vn_date AS vnDate,
+           t.transaction_date AS transactionDate,
+           pu.display_name AS performedByName,
+           pu.role AS performedByRole,
+           CASE
+             WHEN t.type = 'import' THEN COALESCE(tw.name, '')
+             WHEN t.type = 'export' THEN COALESCE(sw.name, '')
+             WHEN t.type = 'transfer' THEN COALESCE(sw.name, '') || ' → ' || COALESCE(tw.name, '')
+             ELSE COALESCE(sw.name, tw.name, '')
+           END AS warehouseLabel,
+           CASE
+             WHEN f.product_type = 'skin' AND f.skin_name IS NOT NULL THEN f.name || ' (' || f.skin_name || ')'
+             ELSE COALESCE(f.name, 'Sản phẩm')
+           END AS fruitSummary,
+           t.total_quantity AS totalQuantity,
+           COALESCE(ti.unit_cost, 0) AS unitCost,
+           COALESCE(ti.unit_sale_price, 0) AS unitSalePrice,
+           CASE WHEN t.type = 'export' THEN t.total_revenue ELSE t.total_cost END AS totalAmount,
+           t.total_cost AS totalCost,
+           t.total_profit AS totalProfit,
+           b.image_url AS imageUrl,
+           b.original_filename AS originalFilename,
+           COALESCE(NULLIF(b.note, ''), t.note) AS note,
+           b.created_at AS createdAt
+         FROM transaction_bills b
+         JOIN transactions t ON t.id = b.transaction_id
+         JOIN users pu ON pu.id = t.performed_by_user_id
+         LEFT JOIN warehouses sw ON sw.id = t.source_warehouse_id
+         LEFT JOIN warehouses tw ON tw.id = t.target_warehouse_id
+         LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
+         LEFT JOIN fruits f ON f.id = ti.fruit_id
+         WHERE ${where.join(' AND ')}
+         ORDER BY t.transaction_date DESC, b.id DESC
+         LIMIT 250`
+      )
+      .all(...params);
+
+    res.json({ bills });
+  });
+
+  app.post('/api/bills/:transactionId', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const transactionId = Number(req.params.transactionId);
+    const imageUrl = String(req.body?.imageUrl || '').trim();
+    const originalFilename = String(req.body?.originalFilename || 'bill.png').trim();
+    const note = String(req.body?.note || '').trim();
+
+    if (!imageUrl) {
+      res.status(400).json({ error: 'Vui lòng tải lên hình ảnh bill.' });
+      return;
+    }
+
+    const tx = db
+      .prepare(`SELECT id, code FROM transactions WHERE id = ?`)
+      .get(transactionId) as { id: number; code: string } | undefined;
+    if (!tx) {
+      res.status(404).json({ error: 'Giao dịch không tồn tại.' });
+      return;
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO transaction_bills (transaction_id, image_url, original_filename, uploaded_by_user_id, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(transactionId, imageUrl, originalFilename, req.user!.id, note, nowIso());
+
+    addAuditLog(req.user!.id, 'UPLOAD_BILL', 'bill', tx.code, `Đính kèm ảnh bill cho giao dịch ${tx.code}`);
+    res.status(201).json({ id: Number(info.lastInsertRowid) });
+  });
+
+  // ===========================================================================
+  // 7. ANALYTICS & REVENUE (ADMIN ONLY — STRICT 403 FOR STAFF)
+  // ===========================================================================
+  app.get('/api/analytics', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const preset = String(req.query.preset || 'last7');
+    const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
+    const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
+    const dashboard = computeAnalyticsDashboard(preset, startDate, endDate);
+    res.json(dashboard);
+  });
+
+  // ===========================================================================
+  // 8. USERS & STAFF MANAGEMENT
+  // ===========================================================================
+  app.get('/api/users', requireAuth, (req: AuthRequest, res: Response) => {
+    const isAdmin = req.user?.role === 'admin';
+    if (!isAdmin) {
+      // Staff only get minimal active directory for chat & owner display
+      const rows = db
+        .prepare(
+          `SELECT id, username, display_name AS displayName, role, avatar_url AS avatarUrl, status
+           FROM users WHERE status = 'active'
+           ORDER BY role ASC, display_name ASC`
+        )
+        .all();
+      res.json({ users: rows });
+      return;
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT
+           u.id, u.username, u.display_name AS displayName, u.role,
+           u.avatar_url AS avatarUrl, u.status, u.created_at AS createdAt,
+           w.id AS warehouseId, w.name AS warehouseName,
+           (SELECT COUNT(*) FROM transactions t WHERE t.performed_by_user_id = u.id) AS transactionCount,
+           (SELECT COUNT(*) FROM messages m WHERE m.sender_id = u.id) AS messageCount
+         FROM users u
+         LEFT JOIN warehouses w ON w.owner_user_id = u.id AND w.status = 'active'
+         ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC`
+      )
+      .all();
+
+    res.json({ users: rows });
+  });
+
+  app.post('/api/users', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const username = String(req.body?.username || '').trim().toLowerCase();
+      const displayName = String(req.body?.displayName || '').trim();
+      const password = String(req.body?.password || '');
+      const avatarUrl = req.body?.avatarUrl ? String(req.body.avatarUrl).trim() : null;
+      const createWarehouse = Boolean(req.body?.createWarehouse);
+      const warehouseName = String(req.body?.warehouseName || `Kho ${displayName}`).trim();
+
+      // Explicitly block creating any second ADMIN account
+      if (req.body?.role && req.body.role !== 'staff') {
+        res.status(403).json({ error: 'Hệ thống chỉ cho phép duy nhất 1 tài khoản ADMIN.' });
+        return;
+      }
+
+      if (!/^[a-z0-9_.-]{3,32}$/.test(username)) {
+        res.status(400).json({ error: 'Tên đăng nhập chỉ gồm chữ thường, số, . _ - (3-32 ký tự).' });
+        return;
+      }
+      if (displayName.length < 2 || displayName.length > 50) {
+        res.status(400).json({ error: 'Tên hiển thị phải từ 2 đến 50 ký tự.' });
+        return;
+      }
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Mật khẩu phải tối thiểu 6 ký tự.' });
+        return;
+      }
+
+      const now = nowIso();
+      const passwordHash = hashPassword(password);
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = db
+          .prepare(
+            `INSERT INTO users (username, display_name, password_hash, role, avatar_url, status, created_at, updated_at)
+             VALUES (?, ?, ?, 'staff', ?, 'active', ?, ?)`
+          )
+          .run(username, displayName, passwordHash, avatarUrl, now, now);
+
+        const newUserId = Number(info.lastInsertRowid);
+        ensureGroupChatMembership(newUserId);
+
+        if (createWarehouse && warehouseName.length >= 2) {
+          db.prepare(
+            `INSERT INTO warehouses (name, owner_user_id, description, status, created_at, updated_at)
+             VALUES (?, ?, ?, 'active', ?, ?)`
+          ).run(warehouseName, newUserId, `Kho riêng của ${displayName}`, now, now);
+        }
+
+        addAuditLog(req.user!.id, 'CREATE_STAFF', 'user', username, `Tạo tài khoản nhân viên: ${displayName}`);
+        db.exec('COMMIT');
+
+        res.status(201).json({ id: newUserId });
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error && err.message.includes('UNIQUE')
+          ? 'Tên đăng nhập hoặc tên kho đã tồn tại.'
+          : err instanceof Error
+            ? err.message
+            : 'Không thể tạo nhân viên.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/users/:id', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const target = db
+      .prepare(`SELECT id, username, role, status FROM users WHERE id = ?`)
+      .get(id) as { id: number; username: string; role: string; status: string } | undefined;
+
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy nhân viên.' });
+      return;
+    }
+
+    if (req.body?.role && req.body.role !== target.role) {
+      res.status(403).json({ error: 'Không được phép thay đổi phân quyền ADMIN.' });
+      return;
+    }
+
+    const displayName = req.body?.displayName !== undefined ? String(req.body.displayName).trim() : null;
+    const avatarUrl = req.body?.avatarUrl !== undefined ? (req.body.avatarUrl ? String(req.body.avatarUrl).trim() : null) : undefined;
+    const status = req.body?.status === 'active' || req.body?.status === 'locked' ? req.body.status : null;
+
+    if (target.role === 'admin' && status === 'locked') {
+      res.status(400).json({ error: 'Không thể khóa tài khoản ADMIN duy nhất.' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE users SET
+         display_name = COALESCE(?, display_name),
+         avatar_url = CASE WHEN ? THEN ? ELSE avatar_url END,
+         status = COALESCE(?, status),
+         updated_at = ?
+       WHERE id = ?`
+    ).run(
+      displayName,
+      avatarUrl !== undefined ? 1 : 0,
+      avatarUrl ?? null,
+      status,
+      nowIso(),
+      id
+    );
+
+    if (req.body?.assignWarehouseId) {
+      const whId = Number(req.body.assignWarehouseId);
+      db.prepare(`UPDATE warehouses SET owner_user_id = ?, updated_at = ? WHERE id = ?`).run(
+        id,
+        nowIso(),
+        whId
+      );
+    }
+
+    addAuditLog(req.user!.id, 'UPDATE_USER', 'user', target.username, `Cập nhật tài khoản ${target.username}`);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/users/:id/reset-password', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const newPassword = String(req.body?.newPassword || '');
+    if (newPassword.length < 6) {
+      res.status(400).json({ error: 'Mật khẩu mới phải tối thiểu 6 ký tự.' });
+      return;
+    }
+
+    const target = db
+      .prepare(`SELECT id, username, role FROM users WHERE id = ?`)
+      .get(id) as { id: number; username: string; role: string } | undefined;
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+      return;
+    }
+    if (target.role === 'admin' && hasEnvAdminPasscode()) {
+      res.status(400).json({ error: 'Mật khẩu ADMIN đang dùng biến môi trường ADMIN_PASSCODE.' });
+      return;
+    }
+
+    db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(
+      hashPassword(newPassword),
+      nowIso(),
+      id
+    );
+    addAuditLog(req.user!.id, 'RESET_PASSWORD', 'user', target.username, `Đổi mật khẩu cho ${target.username}`);
+    res.json({ ok: true });
+  });
+
+  // ===========================================================================
+  // 9. CHAT NỘI BỘ REAL-TIME
+  // ===========================================================================
+  app.get('/api/chat/rooms', requireAuth, (req: AuthRequest, res: Response) => {
+    const userId = req.user!.id;
+    ensureGroupChatMembership(userId);
+
+    const rooms = db
+      .prepare(
+        `SELECT
+           r.id, r.type, r.name,
+           cm.last_read_at AS lastReadAt,
+           (SELECT m.content FROM messages m WHERE m.room_id = r.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastContent,
+           (SELECT m.image_url FROM messages m WHERE m.room_id = r.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastImage,
+           (SELECT m.created_at FROM messages m WHERE m.room_id = r.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessageAt,
+           (SELECT COUNT(*) FROM messages m WHERE m.room_id = r.id AND m.created_at > cm.last_read_at AND m.sender_id != ?) AS unreadCount
+         FROM chat_rooms r
+         JOIN chat_members cm ON cm.room_id = r.id AND cm.user_id = ?
+         ORDER BY r.type ASC, COALESCE(lastMessageAt, r.created_at) DESC`
+      )
+      .all(userId, userId) as Array<{
+      id: number;
+      type: 'group' | 'direct';
+      name: string;
+      lastReadAt: string;
+      lastContent: string | null;
+      lastImage: string | null;
+      lastMessageAt: string | null;
+      unreadCount: number;
+    }>;
+
+    const otherMemberStmt = db.prepare(
+      `SELECT u.id, u.display_name AS displayName, u.avatar_url AS avatarUrl, u.role
+       FROM chat_members cm
+       JOIN users u ON u.id = cm.user_id
+       WHERE cm.room_id = ? AND cm.user_id != ?
+       LIMIT 1`
+    );
+
+    const result = rooms.map((r) => {
+      let other: { id: number; displayName: string; avatarUrl: string | null; role: 'admin' | 'staff' } | undefined;
+      if (r.type === 'direct') {
+        other = otherMemberStmt.get(r.id, userId) as typeof other;
+      }
+      return {
+        id: r.id,
+        type: r.type,
+        name: r.type === 'direct' && other ? other.displayName : r.name,
+        otherUserId: other?.id ?? null,
+        otherUserName: other?.displayName ?? null,
+        otherUserAvatar: other?.avatarUrl ?? null,
+        otherUserRole: other?.role ?? null,
+        lastMessage: r.lastContent || (r.lastImage ? '[Hình ảnh]' : null),
+        lastMessageAt: r.lastMessageAt,
+        unreadCount: r.unreadCount,
+      };
+    });
+
+    res.json({ rooms: result });
+  });
+
+  app.post('/api/chat/direct', requireAuth, (req: AuthRequest, res: Response) => {
+    const myId = req.user!.id;
+    const targetUserId = Number(req.body?.targetUserId);
+    if (!targetUserId || targetUserId === myId) {
+      res.status(400).json({ error: 'Người nhận không hợp lệ.' });
+      return;
+    }
+    const targetUser = db
+      .prepare(`SELECT id, display_name FROM users WHERE id = ? AND status = 'active'`)
+      .get(targetUserId) as { id: number; display_name: string } | undefined;
+    if (!targetUser) {
+      res.status(404).json({ error: 'Người dùng không tồn tại hoặc đã bị khóa.' });
+      return;
+    }
+
+    const low = Math.min(myId, targetUserId);
+    const high = Math.max(myId, targetUserId);
+    const directKey = `dm:${low}:${high}`;
+
+    let room = db
+      .prepare(`SELECT id FROM chat_rooms WHERE direct_key = ?`)
+      .get(directKey) as { id: number } | undefined;
+
+    if (!room) {
+      const now = nowIso();
+      const info = db
+        .prepare(
+          `INSERT INTO chat_rooms (type, name, direct_key, created_by_user_id, created_at)
+           VALUES ('direct', ?, ?, ?, ?)`
+        )
+        .run(`DM ${low}-${high}`, directKey, myId, now);
+      const newRoomId = Number(info.lastInsertRowid);
+      db.prepare(`INSERT OR IGNORE INTO chat_members (room_id, user_id, last_read_at) VALUES (?, ?, ?)`).run(
+        newRoomId,
+        myId,
+        now
+      );
+      db.prepare(`INSERT OR IGNORE INTO chat_members (room_id, user_id, last_read_at) VALUES (?, ?, ?)`).run(
+        newRoomId,
+        targetUserId,
+        '1970-01-01T00:00:00.000Z'
+      );
+      room = { id: newRoomId };
+    }
+
+    res.json({ roomId: room.id });
+  });
+
+  app.get('/api/chat/rooms/:roomId/messages', requireAuth, (req: AuthRequest, res: Response) => {
+    const roomId = Number(req.params.roomId);
+    const membership = db
+      .prepare(`SELECT id FROM chat_members WHERE room_id = ? AND user_id = ?`)
+      .get(roomId, req.user!.id);
+    if (!membership) {
+      res.status(403).json({ error: 'Bạn không thuộc phòng chat này.' });
+      return;
+    }
+
+    const messages = db
+      .prepare(
+        `SELECT
+           m.id, m.room_id AS roomId, m.sender_id AS senderId,
+           u.display_name AS senderName, u.role AS senderRole, u.avatar_url AS senderAvatar,
+           m.content, m.image_url AS imageUrl, m.created_at AS createdAt
+         FROM messages m
+         JOIN users u ON u.id = m.sender_id
+         WHERE m.room_id = ?
+         ORDER BY m.created_at ASC, m.id ASC
+         LIMIT 200`
+      )
+      .all(roomId);
+
+    db.prepare(`UPDATE chat_members SET last_read_at = ? WHERE room_id = ? AND user_id = ?`).run(
+      nowIso(),
+      roomId,
+      req.user!.id
+    );
+
+    res.json({ messages });
+  });
+
+  app.post('/api/chat/rooms/:roomId/messages', requireAuth, (req: AuthRequest, res: Response) => {
+    const roomId = Number(req.params.roomId);
+    const content = String(req.body?.content || '').trim();
+    const imageUrl = req.body?.imageUrl ? String(req.body.imageUrl).trim() : null;
+
+    if (!content && !imageUrl) {
+      res.status(400).json({ error: 'Nội dung tin nhắn không được để trống.' });
+      return;
+    }
+
+    const membership = db
+      .prepare(`SELECT id FROM chat_members WHERE room_id = ? AND user_id = ?`)
+      .get(roomId, req.user!.id);
+    if (!membership) {
+      res.status(403).json({ error: 'Bạn không có quyền gửi tin vào phòng này.' });
+      return;
+    }
+
+    const now = nowIso();
+    const info = db
+      .prepare(
+        `INSERT INTO messages (room_id, sender_id, content, image_url, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(roomId, req.user!.id, content, imageUrl, now);
+
+    const messageId = Number(info.lastInsertRowid);
+    db.prepare(`UPDATE chat_members SET last_read_at = ? WHERE room_id = ? AND user_id = ?`).run(
+      now,
+      roomId,
+      req.user!.id
+    );
+
+    const payload = {
+      id: messageId,
+      roomId,
+      senderId: req.user!.id,
+      senderName: req.user!.displayName,
+      senderRole: req.user!.role,
+      senderAvatar: req.user!.avatarUrl,
+      content,
+      imageUrl,
+      createdAt: now,
+    };
+
+    const memberRows = db
+      .prepare(`SELECT user_id FROM chat_members WHERE room_id = ?`)
+      .all(roomId) as Array<{ user_id: number }>;
+    const memberIds = memberRows.map((m) => m.user_id);
+
+    broadcast('chat:message', payload, memberIds);
+    res.status(201).json({ message: payload });
+  });
+
+  app.post('/api/chat/rooms/:roomId/read', requireAuth, (req: AuthRequest, res: Response) => {
+    const roomId = Number(req.params.roomId);
+    db.prepare(`UPDATE chat_members SET last_read_at = ? WHERE room_id = ? AND user_id = ?`).run(
+      nowIso(),
+      roomId,
+      req.user!.id
+    );
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/chat/messages/:msgId', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const msgId = Number(req.params.msgId);
+    const msg = db.prepare(`SELECT id, room_id FROM messages WHERE id = ?`).get(msgId) as
+      | { id: number; room_id: number }
+      | undefined;
+    if (!msg) {
+      res.status(404).json({ error: 'Tin nhắn không tồn tại.' });
+      return;
+    }
+    db.prepare(`DELETE FROM messages WHERE id = ?`).run(msgId);
+    addAuditLog(req.user!.id, 'DELETE_CHAT_MESSAGE', 'message', msgId, `Xóa tin nhắn #${msgId}`);
+    broadcast('chat:deleted', { id: msgId, roomId: msg.room_id });
+    res.json({ ok: true });
+  });
+
+  // ===========================================================================
+  // 10. NOTIFICATIONS, AUDIT LOGS & SETTINGS
+  // ===========================================================================
+  app.get('/api/notifications', requireAuth, (req: AuthRequest, res: Response) => {
+    const userId = req.user!.id;
+    const rows = db
+      .prepare(
+        `SELECT
+           n.id, n.title, n.body, n.type,
+           u.display_name AS createdByName,
+           u.role AS createdByRole,
+           n.created_at AS createdAt,
+           CASE WHEN nr.notification_id IS NOT NULL THEN 1 ELSE 0 END AS isRead
+         FROM notifications n
+         JOIN users u ON u.id = n.created_by_user_id
+         LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
+         WHERE n.target_user_id IS NULL OR n.target_user_id = ?
+         ORDER BY n.created_at DESC, n.id DESC
+         LIMIT 50`
+      )
+      .all(userId, userId) as Array<Record<string, unknown>>;
+
+    res.json({
+      notifications: rows.map((r) => ({
+        ...r,
+        isRead: Boolean(r.isRead),
+      })),
+    });
+  });
+
+  app.post('/api/notifications', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const title = String(req.body?.title || '').trim();
+    const body = String(req.body?.body || '').trim();
+    const targetUserId = req.body?.targetUserId ? Number(req.body.targetUserId) : null;
+
+    if (!title || !body) {
+      res.status(400).json({ error: 'Tiêu đề và nội dung thông báo không được để trống.' });
+      return;
+    }
+
+    const notifId = addSystemNotification(req.user!.id, title, body, 'announcement', targetUserId);
+    addAuditLog(req.user!.id, 'SEND_NOTIFICATION', 'notification', notifId, `Gửi thông báo: ${title}`);
+    broadcast(
+      'notification:new',
+      { id: notifId, title, body },
+      targetUserId ? [targetUserId, req.user!.id] : undefined
+    );
+
+    res.status(201).json({ id: notifId });
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, (req: AuthRequest, res: Response) => {
+    const userId = req.user!.id;
+    const now = nowIso();
+    const unread = db
+      .prepare(
+        `SELECT n.id FROM notifications n
+         LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
+         WHERE (n.target_user_id IS NULL OR n.target_user_id = ?) AND nr.notification_id IS NULL`
+      )
+      .all(userId, userId) as Array<{ id: number }>;
+
+    const ins = db.prepare(
+      `INSERT OR IGNORE INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?)`
+    );
+    for (const row of unread) ins.run(row.id, userId, now);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/audit-logs', requireAuth, requireAdmin, (_req: AuthRequest, res: Response) => {
+    const logs = db
+      .prepare(
+        `SELECT
+           a.id, a.actor_user_id AS actorUserId, u.display_name AS actorName, u.role AS actorRole,
+           a.action, a.target_type AS targetType, a.target_id AS targetId,
+           a.details, a.created_at AS createdAt
+         FROM audit_logs a
+         JOIN users u ON u.id = a.actor_user_id
+         ORDER BY a.id DESC
+         LIMIT 150`
+      )
+      .all();
+    res.json({ logs });
+  });
+
+  app.get('/api/settings', requireAuth, (_req: AuthRequest, res: Response) => {
+    const rows = db.prepare(`SELECT key, value FROM site_settings`).all() as Array<{
+      key: string;
+      value: string;
+    }>;
+    const settings: Record<string, string> = {};
+    for (const r of rows) settings[r.key] = r.value;
+    res.json({ settings });
+  });
+
+  app.patch('/api/settings', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    const allowed = ['company_name', 'company_notice', 'currency'];
+    const now = nowIso();
+    const upsert = db.prepare(
+      `INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    );
+
+    for (const key of allowed) {
+      if (req.body?.[key] !== undefined) {
+        upsert.run(key, String(req.body[key]).trim(), now);
+      }
+    }
+    addAuditLog(req.user!.id, 'UPDATE_SETTINGS', 'settings', 'site', 'Cập nhật cài đặt hệ thống');
+    res.json({ ok: true, vnDate: toVnDate() });
+  });
+}
