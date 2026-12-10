@@ -21,10 +21,13 @@ import {
   signAuthToken,
 } from './auth.ts';
 import {
+  cancelTransactionAndRecalculate,
+  editTransactionAndRecalculate,
   executeAdjustmentTransaction,
   executeExportTransaction,
   executeImportTransaction,
   executeTransferTransaction,
+  generateUniqueFruitSku,
 } from './inventoryService.ts';
 import { computeAnalyticsDashboard } from './analyticsService.ts';
 
@@ -409,7 +412,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
          FROM warehouses w
          JOIN users u ON u.id = w.owner_user_id
          LEFT JOIN warehouse_inventory wi ON wi.warehouse_id = w.id
-         LEFT JOIN fruits f ON f.id = wi.fruit_id
+         LEFT JOIN fruits f ON f.id = wi.fruit_id AND f.deleted_at IS NULL
          WHERE w.status = 'active'
          GROUP BY w.id
          ORDER BY w.id ASC`
@@ -420,27 +423,31 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
       for (const w of warehouses) {
         const valRow = db
           .prepare(
-            `SELECT COALESCE(SUM(remaining_quantity * unit_cost), 0) AS cap
-             FROM inventory_batches WHERE warehouse_id = ? AND remaining_quantity > 0`
+            `SELECT COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) AS cap
+             FROM inventory_batches ib
+             JOIN fruits f ON f.id = ib.fruit_id AND f.deleted_at IS NULL
+             WHERE ib.warehouse_id = ? AND ib.remaining_quantity > 0`
           )
           .get(Number(w.id)) as { cap: number };
         w.totalInventoryValue = valRow.cap;
       }
     }
 
-    const statusFilter = isAdmin ? `1=1` : `f.status = 'active'`;
+    const statusFilter = isAdmin ? `f.deleted_at IS NULL` : `f.deleted_at IS NULL AND f.status = 'active'`;
     const products = db
       .prepare(
         `SELECT
            f.id, f.sku, f.name, f.product_type AS productType,
+           f.fruit_category AS fruitCategory,
            f.base_fruit_id AS baseFruitId, bf.name AS baseFruitName,
            f.skin_name AS skinName, f.image_url AS imageUrl,
            f.description, f.sale_price AS salePrice,
+           f.stock_managed AS stockManaged,
            ${isAdmin ? 'f.default_cost_price AS defaultCostPrice,' : ''}
            f.status, f.created_at AS createdAt, f.updated_at AS updatedAt,
            COALESCE(SUM(CASE WHEN w.status = 'active' THEN wi.quantity ELSE 0 END), 0) AS totalQuantity
          FROM fruits f
-         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id
+         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id AND bf.deleted_at IS NULL
          LEFT JOIN warehouse_inventory wi ON wi.fruit_id = f.id
          LEFT JOIN warehouses w ON w.id = wi.warehouse_id
          WHERE ${statusFilter}
@@ -461,6 +468,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
            wi.quantity
          FROM warehouse_inventory wi
          JOIN warehouses w ON w.id = wi.warehouse_id AND w.status = 'active'
+         JOIN fruits f ON f.id = wi.fruit_id AND f.deleted_at IS NULL
          JOIN users u ON u.id = w.owner_user_id
          WHERE wi.quantity > 0
          ORDER BY wi.quantity DESC, w.id ASC`
@@ -508,7 +516,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
          FROM warehouses w
          JOIN users u ON u.id = w.owner_user_id
          LEFT JOIN warehouse_inventory wi ON wi.warehouse_id = w.id
-         LEFT JOIN fruits f ON f.id = wi.fruit_id
+         LEFT JOIN fruits f ON f.id = wi.fruit_id AND f.deleted_at IS NULL
          GROUP BY w.id
          ORDER BY w.status ASC, w.id ASC`
       )
@@ -518,8 +526,10 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
       for (const w of rows) {
         const cap = db
           .prepare(
-            `SELECT COALESCE(SUM(remaining_quantity * unit_cost), 0) AS val
-             FROM inventory_batches WHERE warehouse_id = ? AND remaining_quantity > 0`
+            `SELECT COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) AS val
+             FROM inventory_batches ib
+             JOIN fruits f ON f.id = ib.fruit_id AND f.deleted_at IS NULL
+             WHERE ib.warehouse_id = ? AND ib.remaining_quantity > 0`
           )
           .get(Number(w.id)) as { val: number };
         w.totalInventoryValue = cap.val;
@@ -624,6 +634,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
            f.sku,
            f.name AS fruitName,
            f.product_type AS productType,
+           f.fruit_category AS fruitCategory,
            f.base_fruit_id AS baseFruitId,
            bf.name AS baseFruitName,
            f.skin_name AS skinName,
@@ -637,7 +648,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
          FROM warehouse_inventory wi
          JOIN warehouses w ON w.id = wi.warehouse_id
          JOIN users u ON u.id = w.owner_user_id
-         JOIN fruits f ON f.id = wi.fruit_id
+         JOIN fruits f ON f.id = wi.fruit_id AND f.deleted_at IS NULL
          LEFT JOIN fruits bf ON bf.id = f.base_fruit_id
          WHERE wi.warehouse_id = ? AND wi.quantity > 0
            ${isAdmin ? '' : "AND f.status = 'active'"}
@@ -662,33 +673,53 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
   });
 
   // ===========================================================================
-  // 4. DANH MỤC TRÁI THƯỜNG & SKIN TRÁI (ADMIN MANAGES, STAFF READS WITHOUT COST)
+  // 4. DANH MỤC TRÁI GỐC, TRÁI THƯỜNG, SKIN TRÁI & TRÁI MỚI CẬP NHẬT
   // ===========================================================================
   app.get('/api/fruits', requireAuth, (req: AuthRequest, res: Response) => {
     const isAdmin = req.user?.role === 'admin';
     const typeFilter = req.query.type === 'normal' || req.query.type === 'skin' ? req.query.type : null;
+    const categoryFilter =
+      req.query.category === 'normal' ||
+      req.query.category === 'skin' ||
+      req.query.category === 'new_update'
+        ? req.query.category
+        : null;
+
+    const whereParts: string[] = ['f.deleted_at IS NULL'];
+    const params: string[] = [];
+    if (!isAdmin) {
+      whereParts.push("f.status = 'active'");
+    }
+    if (typeFilter) {
+      whereParts.push('f.product_type = ?');
+      params.push(typeFilter);
+    }
+    if (categoryFilter) {
+      whereParts.push('f.fruit_category = ?');
+      params.push(categoryFilter);
+    }
 
     const rows = db
       .prepare(
         `SELECT
            f.id, f.sku, f.name, f.product_type AS productType,
+           f.fruit_category AS fruitCategory,
            f.base_fruit_id AS baseFruitId, bf.name AS baseFruitName,
            f.skin_name AS skinName, f.image_url AS imageUrl,
            f.description, f.sale_price AS salePrice,
+           f.stock_managed AS stockManaged,
            ${isAdmin ? 'f.default_cost_price AS defaultCostPrice,' : ''}
            f.status, f.created_at AS createdAt, f.updated_at AS updatedAt,
            COALESCE(SUM(CASE WHEN w.status = 'active' THEN wi.quantity ELSE 0 END), 0) AS totalQuantity
          FROM fruits f
-         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id
+         LEFT JOIN fruits bf ON bf.id = f.base_fruit_id AND bf.deleted_at IS NULL
          LEFT JOIN warehouse_inventory wi ON wi.fruit_id = f.id
          LEFT JOIN warehouses w ON w.id = wi.warehouse_id
-         WHERE 1=1
-           ${isAdmin ? '' : "AND f.status = 'active'"}
-           ${typeFilter ? 'AND f.product_type = ?' : ''}
+         WHERE ${whereParts.join(' AND ')}
          GROUP BY f.id
          ORDER BY f.created_at DESC, f.id DESC`
       )
-      .all(...(typeFilter ? [typeFilter] : []));
+      .all(...params);
 
     res.json({ fruits: rows });
   });
@@ -696,14 +727,32 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
   app.post('/api/fruits', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
     try {
       const name = String(req.body?.name || '').trim();
-      const productType = req.body?.productType === 'skin' ? 'skin' : 'normal';
+      const rawCategory = req.body?.fruitCategory;
+      const fruitCategory: 'normal' | 'skin' | 'new_update' =
+        rawCategory === 'skin' || rawCategory === 'new_update'
+          ? rawCategory
+          : req.body?.productType === 'skin'
+            ? 'skin'
+            : 'normal';
+      const productType: 'normal' | 'skin' =
+        fruitCategory === 'skin' ? 'skin' : req.body?.productType === 'skin' ? 'skin' : 'normal';
       const baseFruitId = req.body?.baseFruitId ? Number(req.body.baseFruitId) : null;
-      const skinName = req.body?.skinName ? String(req.body.skinName).trim() : null;
+      const skinName =
+        productType === 'skin'
+          ? String(req.body?.skinName || '').trim() || null
+          : null;
       const imageUrl = sanitizeImageUrl(req.body?.imageUrl);
       const description = String(req.body?.description || '').trim();
       const defaultCostPrice = Number(req.body?.defaultCostPrice ?? 0);
       const salePrice = Number(req.body?.salePrice ?? 0);
       const status = req.body?.status === 'hidden' ? 'hidden' : 'active';
+      const initialQuantity =
+        req.body?.initialQuantity !== undefined && req.body?.initialQuantity !== ''
+          ? Number(req.body.initialQuantity)
+          : 0;
+      const initialWarehouseId = req.body?.initialWarehouseId
+        ? Number(req.body.initialWarehouseId)
+        : null;
 
       if (name.length < 1 || name.length > 100) {
         res.status(400).json({ error: 'Tên sản phẩm không hợp lệ.' });
@@ -721,25 +770,27 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         res.status(400).json({ error: 'Giá bán không hợp lệ.' });
         return;
       }
+      if (!Number.isInteger(initialQuantity) || initialQuantity < 0) {
+        res.status(400).json({ error: 'Số lượng tồn kho ban đầu phải là số nguyên >= 0.' });
+        return;
+      }
 
-      const prefix = productType === 'skin' ? 'SKN' : 'FRT';
-      const countRow = db
-        .prepare(`SELECT COUNT(*) AS cnt FROM fruits WHERE product_type = ?`)
-        .get(productType) as { cnt: number };
-      const sku = `${prefix}-${String((countRow?.cnt ?? 0) + 1).padStart(4, '0')}`;
+      const prefix = productType === 'skin' ? 'SKN' : fruitCategory === 'new_update' ? 'UPD' : 'FRT';
+      const sku = generateUniqueFruitSku(prefix);
       const now = nowIso();
 
       const info = db
         .prepare(
           `INSERT INTO fruits (
-             sku, name, product_type, base_fruit_id, skin_name, image_url,
-             description, default_cost_price, sale_price, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             sku, name, product_type, fruit_category, base_fruit_id, skin_name, image_url,
+             description, default_cost_price, sale_price, stock_managed, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
         )
         .run(
           sku,
           name,
           productType,
+          fruitCategory,
           baseFruitId,
           skinName,
           imageUrl,
@@ -752,17 +803,50 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         );
 
       const newId = Number(info.lastInsertRowid);
+
+      if (initialQuantity > 0) {
+        let targetWhId = initialWarehouseId;
+        if (!targetWhId) {
+          const fallbackWh = db
+            .prepare(
+              `SELECT id FROM warehouses WHERE status = 'active'
+               ORDER BY CASE WHEN owner_user_id = ? THEN 0 ELSE 1 END, id ASC LIMIT 1`
+            )
+            .get(req.user!.id) as { id: number } | undefined;
+          targetWhId = fallbackWh?.id ?? null;
+        }
+        if (targetWhId) {
+          executeImportTransaction({
+            targetWarehouseId: targetWhId,
+            fruitId: newId,
+            quantity: initialQuantity,
+            unitCost: defaultCostPrice,
+            salePrice,
+            performedByUserId: req.user!.id,
+            createdByUserId: req.user!.id,
+            note: 'Tồn kho ban đầu khi tạo sản phẩm',
+          });
+          broadcast('inventory:updated', { fruitId: newId });
+        }
+      }
+
       const displayLabel = productType === 'skin' && skinName ? `${name} (${skinName})` : name;
       addAuditLog(req.user!.id, 'CREATE_PRODUCT', 'fruit', sku, `Thêm sản phẩm mới: ${displayLabel}`);
 
       const notifId = addSystemNotification(
         req.user!.id,
-        '🆕 DANH MỤC MỚI ĐÃ ĐƯỢC CẬP NHẬT',
-        `Sản phẩm ${productType === 'skin' ? 'Skin' : 'Trái'} mới: ${displayLabel} (${sku}) đã được thêm vào hệ thống.`,
+        'DANH MỤC MỚI ĐÃ ĐƯỢC CẬP NHẬT',
+        `Sản phẩm ${
+          fruitCategory === 'new_update'
+            ? 'mới cập nhật'
+            : productType === 'skin'
+              ? 'Skin'
+              : 'Trái'
+        }: ${displayLabel} (${sku}) đã được thêm vào hệ thống.`,
         'catalog'
       );
 
-      broadcast('notification:new', { id: notifId, title: '🆕 DANH MỤC MỚI ĐÃ ĐƯỢC CẬP NHẬT' });
+      broadcast('notification:new', { id: notifId, title: 'DANH MỤC MỚI ĐÃ ĐƯỢC CẬP NHẬT' });
       broadcast('catalog:updated', { fruitId: newId });
 
       res.status(201).json({ id: newId, sku });
@@ -772,55 +856,202 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
   });
 
   app.patch('/api/fruits/:id', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
-    const id = Number(req.params.id);
-    const existing = db.prepare(`SELECT id, sku, name FROM fruits WHERE id = ?`).get(id) as
-      | { id: number; sku: string; name: string }
-      | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Không tìm thấy sản phẩm.' });
-      return;
+    try {
+      const id = Number(req.params.id);
+      const existing = db
+        .prepare(`SELECT id, sku, name, product_type, fruit_category, default_cost_price FROM fruits WHERE id = ? AND deleted_at IS NULL`)
+        .get(id) as
+        | {
+            id: number;
+            sku: string;
+            name: string;
+            product_type: 'normal' | 'skin';
+            fruit_category: 'normal' | 'skin' | 'new_update';
+            default_cost_price: number;
+          }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Không tìm thấy sản phẩm.' });
+        return;
+      }
+
+      const name = req.body?.name !== undefined ? String(req.body.name).trim() : null;
+      const rawCat = req.body?.fruitCategory;
+      const fruitCategory: 'normal' | 'skin' | 'new_update' | null =
+        rawCat === 'normal' || rawCat === 'skin' || rawCat === 'new_update' ? rawCat : null;
+      const productType: 'normal' | 'skin' | null =
+        fruitCategory === 'skin'
+          ? 'skin'
+          : req.body?.productType === 'normal' || req.body?.productType === 'skin'
+            ? req.body.productType
+            : fruitCategory === 'normal'
+              ? 'normal'
+              : null;
+      const skinName = req.body?.skinName !== undefined ? String(req.body.skinName).trim() || null : undefined;
+      const baseFruitId = req.body?.baseFruitId !== undefined ? (req.body.baseFruitId ? Number(req.body.baseFruitId) : null) : undefined;
+      const imageUrl = req.body?.imageUrl !== undefined ? sanitizeImageUrl(req.body.imageUrl) : undefined;
+      const description = req.body?.description !== undefined ? String(req.body.description).trim() : null;
+      const defaultCostPrice = req.body?.defaultCostPrice !== undefined ? Number(req.body.defaultCostPrice) : null;
+      const salePrice = req.body?.salePrice !== undefined ? Number(req.body.salePrice) : null;
+      const status = req.body?.status === 'active' || req.body?.status === 'hidden' ? req.body.status : null;
+
+      if (name !== null && (name.length < 1 || name.length > 100)) {
+        res.status(400).json({ error: 'Tên sản phẩm phải từ 1 đến 100 ký tự.' });
+        return;
+      }
+      if (defaultCostPrice !== null && (!Number.isFinite(defaultCostPrice) || defaultCostPrice < 0)) {
+        res.status(400).json({ error: 'Giá nhập không hợp lệ.' });
+        return;
+      }
+      if (salePrice !== null && (!Number.isFinite(salePrice) || salePrice < 0)) {
+        res.status(400).json({ error: 'Giá bán không hợp lệ.' });
+        return;
+      }
+
+      db.prepare(
+        `UPDATE fruits SET
+           name = COALESCE(?, name),
+           product_type = COALESCE(?, product_type),
+           fruit_category = COALESCE(?, fruit_category),
+           skin_name = CASE WHEN ? THEN ? ELSE skin_name END,
+           base_fruit_id = CASE WHEN ? THEN ? ELSE base_fruit_id END,
+           image_url = CASE WHEN ? THEN ? ELSE image_url END,
+           description = COALESCE(?, description),
+           default_cost_price = COALESCE(?, default_cost_price),
+           sale_price = COALESCE(?, sale_price),
+           status = COALESCE(?, status),
+           updated_at = ?
+         WHERE id = ?`
+      ).run(
+        name,
+        productType,
+        fruitCategory,
+        skinName !== undefined ? 1 : 0,
+        skinName ?? null,
+        baseFruitId !== undefined ? 1 : 0,
+        baseFruitId ?? null,
+        imageUrl !== undefined ? 1 : 0,
+        imageUrl ?? null,
+        description,
+        defaultCostPrice,
+        salePrice,
+        status,
+        nowIso(),
+        id
+      );
+
+      // Optional stock adjustment directly from Edit Fruit modal
+      if (req.body?.targetStockQuantity !== undefined && req.body?.targetStockQuantity !== '') {
+        const targetQty = Number(req.body.targetStockQuantity);
+        if (!Number.isInteger(targetQty) || targetQty < 0) {
+          res.status(400).json({ error: 'Số lượng tồn kho phải là số nguyên >= 0.' });
+          return;
+        }
+        const curRow = db
+          .prepare(
+            `SELECT COALESCE(SUM(CASE WHEN w.status = 'active' THEN wi.quantity ELSE 0 END), 0) AS qty
+             FROM warehouse_inventory wi
+             JOIN warehouses w ON w.id = wi.warehouse_id
+             WHERE wi.fruit_id = ?`
+          )
+          .get(id) as { qty: number };
+        const diff = targetQty - (curRow?.qty ?? 0);
+        if (diff !== 0) {
+          const whId = req.body?.adjustWarehouseId ? Number(req.body.adjustWarehouseId) : null;
+          let chosenWhId = whId;
+          if (!chosenWhId) {
+            if (diff < 0) {
+              const richest = db
+                .prepare(
+                  `SELECT wi.warehouse_id AS wid FROM warehouse_inventory wi
+                   JOIN warehouses w ON w.id = wi.warehouse_id AND w.status = 'active'
+                   WHERE wi.fruit_id = ? AND wi.quantity >= ?
+                   ORDER BY wi.quantity DESC LIMIT 1`
+                )
+                .get(id, Math.abs(diff)) as { wid: number } | undefined;
+              chosenWhId = richest?.wid ?? null;
+            }
+            if (!chosenWhId) {
+              const adminWh = db
+                .prepare(
+                  `SELECT id FROM warehouses WHERE status = 'active'
+                   ORDER BY CASE WHEN owner_user_id = ? THEN 0 ELSE 1 END, id ASC LIMIT 1`
+                )
+                .get(req.user!.id) as { id: number } | undefined;
+              chosenWhId = adminWh?.id ?? null;
+            }
+          }
+          if (!chosenWhId) {
+            res.status(400).json({ error: 'Không tìm thấy kho phù hợp để điều chỉnh tồn kho.' });
+            return;
+          }
+          executeAdjustmentTransaction({
+            warehouseId: chosenWhId,
+            fruitId: id,
+            deltaQuantity: diff,
+            unitCost: defaultCostPrice ?? existing.default_cost_price,
+            performedByUserId: req.user!.id,
+            createdByUserId: req.user!.id,
+            note: 'Điều chỉnh tồn kho từ quản lý trái',
+          });
+          broadcast('inventory:updated', { fruitId: id });
+        }
+      }
+
+      addAuditLog(req.user!.id, 'UPDATE_PRODUCT', 'fruit', existing.sku, `Cập nhật sản phẩm ${name || existing.name}`);
+      broadcast('catalog:updated', { fruitId: id });
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không thể cập nhật sản phẩm.' });
     }
+  });
 
-    const name = req.body?.name !== undefined ? String(req.body.name).trim() : null;
-    const skinName = req.body?.skinName !== undefined ? String(req.body.skinName).trim() : undefined;
-    const baseFruitId = req.body?.baseFruitId !== undefined ? (req.body.baseFruitId ? Number(req.body.baseFruitId) : null) : undefined;
-    const imageUrl = req.body?.imageUrl !== undefined ? sanitizeImageUrl(req.body.imageUrl) : undefined;
-    const description = req.body?.description !== undefined ? String(req.body.description).trim() : null;
-    const defaultCostPrice = req.body?.defaultCostPrice !== undefined ? Number(req.body.defaultCostPrice) : null;
-    const salePrice = req.body?.salePrice !== undefined ? Number(req.body.salePrice) : null;
-    const status = req.body?.status === 'active' || req.body?.status === 'hidden' ? req.body.status : null;
+  app.delete('/api/fruits/:id', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      const existing = db
+        .prepare(`SELECT id, sku, name FROM fruits WHERE id = ? AND deleted_at IS NULL`)
+        .get(id) as { id: number; sku: string; name: string } | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Không tìm thấy sản phẩm.' });
+        return;
+      }
 
-    db.prepare(
-      `UPDATE fruits SET
-         name = COALESCE(?, name),
-         skin_name = CASE WHEN ? THEN ? ELSE skin_name END,
-         base_fruit_id = CASE WHEN ? THEN ? ELSE base_fruit_id END,
-         image_url = CASE WHEN ? THEN ? ELSE image_url END,
-         description = COALESCE(?, description),
-         default_cost_price = COALESCE(?, default_cost_price),
-         sale_price = COALESCE(?, sale_price),
-         status = COALESCE(?, status),
-         updated_at = ?
-       WHERE id = ?`
-    ).run(
-      name,
-      skinName !== undefined ? 1 : 0,
-      skinName ?? null,
-      baseFruitId !== undefined ? 1 : 0,
-      baseFruitId ?? null,
-      imageUrl !== undefined ? 1 : 0,
-      imageUrl ?? null,
-      description,
-      defaultCostPrice,
-      salePrice,
-      status,
-      nowIso(),
-      id
-    );
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const hasTx = db
+          .prepare(`SELECT 1 FROM transaction_items WHERE fruit_id = ? LIMIT 1`)
+          .get(id);
 
-    addAuditLog(req.user!.id, 'UPDATE_PRODUCT', 'fruit', existing.sku, `Cập nhật sản phẩm ${name || existing.name}`);
-    broadcast('catalog:updated', { fruitId: id });
-    res.json({ ok: true });
+        db.prepare(`UPDATE fruits SET base_fruit_id = NULL WHERE base_fruit_id = ?`).run(id);
+        db.prepare(`DELETE FROM warehouse_inventory WHERE fruit_id = ?`).run(id);
+
+        if (hasTx) {
+          // Soft-delete so historical transactions, bills, and financial reports remain 100% intact
+          db.prepare(
+            `UPDATE inventory_batches SET remaining_quantity = 0 WHERE fruit_id = ?`
+          ).run(id);
+          db.prepare(
+            `UPDATE fruits SET deleted_at = ?, status = 'hidden', updated_at = ? WHERE id = ?`
+          ).run(nowIso(), nowIso(), id);
+        } else {
+          db.prepare(`DELETE FROM inventory_batches WHERE fruit_id = ?`).run(id);
+          db.prepare(`DELETE FROM fruits WHERE id = ?`).run(id);
+        }
+
+        addAuditLog(req.user!.id, 'DELETE_PRODUCT', 'fruit', existing.sku, `Xóa sản phẩm ${existing.name}`);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      broadcast('catalog:updated', { fruitId: id });
+      broadcast('inventory:updated', { fruitId: id });
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Không thể xóa sản phẩm.' });
+    }
   });
 
   // ===========================================================================
@@ -866,6 +1097,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
       .prepare(
         `SELECT
            t.id, t.code, t.type,
+           COALESCE(t.status, 'completed') AS status,
            t.source_warehouse_id AS sourceWarehouseId, sw.name AS sourceWarehouseName,
            t.target_warehouse_id AS targetWarehouseId, tw.name AS targetWarehouseName,
            t.performed_by_user_id AS performedByUserId, pu.display_name AS performedByName, pu.role AS performedByRole,
@@ -876,7 +1108,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
            t.total_profit AS totalProfit,
            t.transaction_date AS transactionDate,
            t.vn_date AS vnDate,
-           t.note, t.created_at AS createdAt
+           t.note, t.created_at AS createdAt, t.updated_at AS updatedAt
          FROM transactions t
          LEFT JOIN warehouses sw ON sw.id = t.source_warehouse_id
          LEFT JOIN warehouses tw ON tw.id = t.target_warehouse_id
@@ -891,7 +1123,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     const itemStmt = db.prepare(
       `SELECT
          ti.id, ti.fruit_id AS fruitId, f.sku, f.name AS fruitName,
-         f.product_type AS productType, f.skin_name AS skinName, f.image_url AS imageUrl,
+         f.product_type AS productType, f.fruit_category AS fruitCategory, f.skin_name AS skinName, f.image_url AS imageUrl,
          ti.quantity, ti.unit_cost AS unitCost, ti.unit_sale_price AS unitSalePrice,
          ti.line_revenue AS lineRevenue, ti.line_cost AS lineCost, ti.line_profit AS lineProfit
        FROM transaction_items ti
@@ -917,7 +1149,15 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     try {
       const result = executeImportTransaction({
         targetWarehouseId: Number(req.body?.targetWarehouseId),
-        fruitId: Number(req.body?.fruitId),
+        fruitId: req.body?.fruitId ? Number(req.body.fruitId) : null,
+        fruitName: req.body?.fruitName ? String(req.body.fruitName) : null,
+        productType: req.body?.productType === 'skin' ? 'skin' : req.body?.productType === 'normal' ? 'normal' : undefined,
+        fruitCategory:
+          req.body?.fruitCategory === 'skin' || req.body?.fruitCategory === 'new_update' || req.body?.fruitCategory === 'normal'
+            ? req.body.fruitCategory
+            : undefined,
+        skinName: req.body?.skinName ? String(req.body.skinName) : null,
+        salePrice: req.body?.salePrice !== undefined ? Number(req.body.salePrice) : undefined,
         quantity: Number(req.body?.quantity),
         unitCost: Number(req.body?.unitCost),
         performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
@@ -928,6 +1168,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
+      if (result.fruitCreated) broadcast('catalog:updated', {});
       broadcast('inventory:updated', { transactionId: result.transactionId });
       res.status(201).json(result);
     } catch (err: unknown) {
@@ -939,9 +1180,17 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     try {
       const result = executeExportTransaction({
         sourceWarehouseId: Number(req.body?.sourceWarehouseId),
-        fruitId: Number(req.body?.fruitId),
+        fruitId: req.body?.fruitId ? Number(req.body.fruitId) : null,
+        fruitName: req.body?.fruitName ? String(req.body.fruitName) : null,
+        productType: req.body?.productType === 'skin' ? 'skin' : req.body?.productType === 'normal' ? 'normal' : undefined,
+        fruitCategory:
+          req.body?.fruitCategory === 'skin' || req.body?.fruitCategory === 'new_update' || req.body?.fruitCategory === 'normal'
+            ? req.body.fruitCategory
+            : undefined,
+        skinName: req.body?.skinName ? String(req.body.skinName) : null,
         quantity: Number(req.body?.quantity),
         unitSalePrice: Number(req.body?.unitSalePrice),
+        unitCost: req.body?.unitCost !== undefined && req.body?.unitCost !== '' ? Number(req.body.unitCost) : undefined,
         performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
         createdByUserId: req.user!.id,
         transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
@@ -950,6 +1199,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
+      if (result.fruitCreated) broadcast('catalog:updated', {});
       broadcast('inventory:updated', { transactionId: result.transactionId });
       res.status(201).json(result);
     } catch (err: unknown) {
@@ -962,7 +1212,14 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
       const result = executeTransferTransaction({
         sourceWarehouseId: Number(req.body?.sourceWarehouseId),
         targetWarehouseId: Number(req.body?.targetWarehouseId),
-        fruitId: Number(req.body?.fruitId),
+        fruitId: req.body?.fruitId ? Number(req.body.fruitId) : null,
+        fruitName: req.body?.fruitName ? String(req.body.fruitName) : null,
+        productType: req.body?.productType === 'skin' ? 'skin' : req.body?.productType === 'normal' ? 'normal' : undefined,
+        fruitCategory:
+          req.body?.fruitCategory === 'skin' || req.body?.fruitCategory === 'new_update' || req.body?.fruitCategory === 'normal'
+            ? req.body.fruitCategory
+            : undefined,
+        skinName: req.body?.skinName ? String(req.body.skinName) : null,
         quantity: Number(req.body?.quantity),
         performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
         createdByUserId: req.user!.id,
@@ -983,9 +1240,17 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     try {
       const result = executeAdjustmentTransaction({
         warehouseId: Number(req.body?.warehouseId),
-        fruitId: Number(req.body?.fruitId),
+        fruitId: req.body?.fruitId ? Number(req.body.fruitId) : null,
+        fruitName: req.body?.fruitName ? String(req.body.fruitName) : null,
+        productType: req.body?.productType === 'skin' ? 'skin' : req.body?.productType === 'normal' ? 'normal' : undefined,
+        fruitCategory:
+          req.body?.fruitCategory === 'skin' || req.body?.fruitCategory === 'new_update' || req.body?.fruitCategory === 'normal'
+            ? req.body.fruitCategory
+            : undefined,
+        skinName: req.body?.skinName ? String(req.body.skinName) : null,
         deltaQuantity: Number(req.body?.deltaQuantity),
         unitCost: req.body?.unitCost !== undefined ? Number(req.body.unitCost) : undefined,
+        salePrice: req.body?.salePrice !== undefined ? Number(req.body.salePrice) : undefined,
         performedByUserId: Number(req.body?.performedByUserId || req.user!.id),
         createdByUserId: req.user!.id,
         transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
@@ -994,10 +1259,62 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
+      if (result.fruitCreated) broadcast('catalog:updated', {});
       broadcast('inventory:updated', { transactionId: result.transactionId });
       res.status(201).json(result);
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Lỗi điều chỉnh kho.' });
+    }
+  });
+
+  app.patch('/api/transactions/:id', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const txId = Number(req.params.id);
+      const result = editTransactionAndRecalculate(txId, req.user!.id, {
+        fruitId: req.body?.fruitId ? Number(req.body.fruitId) : undefined,
+        fruitName: req.body?.fruitName ? String(req.body.fruitName) : undefined,
+        productType: req.body?.productType === 'skin' ? 'skin' : req.body?.productType === 'normal' ? 'normal' : undefined,
+        fruitCategory:
+          req.body?.fruitCategory === 'skin' || req.body?.fruitCategory === 'new_update' || req.body?.fruitCategory === 'normal'
+            ? req.body.fruitCategory
+            : undefined,
+        skinName: req.body?.skinName ? String(req.body.skinName) : undefined,
+        quantity: req.body?.quantity !== undefined ? Number(req.body.quantity) : undefined,
+        unitCost: req.body?.unitCost !== undefined ? Number(req.body.unitCost) : undefined,
+        unitSalePrice: req.body?.unitSalePrice !== undefined ? Number(req.body.unitSalePrice) : undefined,
+        sourceWarehouseId:
+          req.body?.sourceWarehouseId !== undefined
+            ? req.body.sourceWarehouseId
+              ? Number(req.body.sourceWarehouseId)
+              : null
+            : undefined,
+        targetWarehouseId:
+          req.body?.targetWarehouseId !== undefined
+            ? req.body.targetWarehouseId
+              ? Number(req.body.targetWarehouseId)
+              : null
+            : undefined,
+        performedByUserId: req.body?.performedByUserId ? Number(req.body.performedByUserId) : undefined,
+        transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
+        note: req.body?.note !== undefined ? String(req.body.note) : undefined,
+      });
+      broadcast('inventory:updated', { transactionId: txId });
+      broadcast('catalog:updated', {});
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không thể sửa giao dịch.' });
+    }
+  });
+
+  app.post('/api/transactions/:id/cancel', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
+    try {
+      const txId = Number(req.params.id);
+      const reason = req.body?.reason ? String(req.body.reason) : '';
+      const result = cancelTransactionAndRecalculate(txId, req.user!.id, reason);
+      broadcast('inventory:updated', { transactionId: txId });
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không thể hủy giao dịch.' });
     }
   });
 
@@ -1038,44 +1355,45 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     const bills = db
       .prepare(
         `SELECT
-           b.id,
-           b.transaction_id AS transactionId,
-           t.code AS transactionCode,
-           t.type AS transactionType,
-           t.vn_date AS vnDate,
-           t.transaction_date AS transactionDate,
-           pu.display_name AS performedByName,
-           pu.role AS performedByRole,
-           CASE
-             WHEN t.type = 'import' THEN COALESCE(tw.name, '')
-             WHEN t.type = 'export' THEN COALESCE(sw.name, '')
-             WHEN t.type = 'transfer' THEN COALESCE(sw.name, '') || ' → ' || COALESCE(tw.name, '')
-             ELSE COALESCE(sw.name, tw.name, '')
-           END AS warehouseLabel,
-           CASE
-             WHEN f.product_type = 'skin' AND f.skin_name IS NOT NULL THEN f.name || ' (' || f.skin_name || ')'
-             ELSE COALESCE(f.name, 'Sản phẩm')
-           END AS fruitSummary,
-           t.total_quantity AS totalQuantity,
-           COALESCE(ti.unit_cost, 0) AS unitCost,
-           COALESCE(ti.unit_sale_price, 0) AS unitSalePrice,
-           CASE WHEN t.type = 'export' THEN t.total_revenue ELSE t.total_cost END AS totalAmount,
-           t.total_cost AS totalCost,
-           t.total_profit AS totalProfit,
-           b.image_url AS imageUrl,
-           b.original_filename AS originalFilename,
-           COALESCE(NULLIF(b.note, ''), t.note) AS note,
-           b.created_at AS createdAt
-         FROM transaction_bills b
-         JOIN transactions t ON t.id = b.transaction_id
-         JOIN users pu ON pu.id = t.performed_by_user_id
-         LEFT JOIN warehouses sw ON sw.id = t.source_warehouse_id
-         LEFT JOIN warehouses tw ON tw.id = t.target_warehouse_id
-         LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
-         LEFT JOIN fruits f ON f.id = ti.fruit_id
-         WHERE ${where.join(' AND ')}
-         ORDER BY t.transaction_date DESC, b.id DESC
-         LIMIT 250`
+            b.id,
+            b.transaction_id AS transactionId,
+            t.code AS transactionCode,
+            t.type AS transactionType,
+            COALESCE(t.status, 'completed') AS transactionStatus,
+            t.vn_date AS vnDate,
+            t.transaction_date AS transactionDate,
+            pu.display_name AS performedByName,
+            pu.role AS performedByRole,
+            CASE
+              WHEN t.type = 'import' THEN COALESCE(tw.name, '')
+              WHEN t.type = 'export' THEN COALESCE(sw.name, '')
+              WHEN t.type = 'transfer' THEN COALESCE(sw.name, '') || ' → ' || COALESCE(tw.name, '')
+              ELSE COALESCE(sw.name, tw.name, '')
+            END AS warehouseLabel,
+            CASE
+              WHEN f.product_type = 'skin' AND f.skin_name IS NOT NULL THEN f.name || ' (' || f.skin_name || ')'
+              ELSE COALESCE(f.name, 'Sản phẩm')
+            END AS fruitSummary,
+            t.total_quantity AS totalQuantity,
+            COALESCE(ti.unit_cost, 0) AS unitCost,
+            COALESCE(ti.unit_sale_price, 0) AS unitSalePrice,
+            CASE WHEN t.type = 'export' THEN t.total_revenue ELSE t.total_cost END AS totalAmount,
+            t.total_cost AS totalCost,
+            t.total_profit AS totalProfit,
+            b.image_url AS imageUrl,
+            b.original_filename AS originalFilename,
+            COALESCE(NULLIF(b.note, ''), t.note) AS note,
+            b.created_at AS createdAt
+          FROM transaction_bills b
+          JOIN transactions t ON t.id = b.transaction_id
+          JOIN users pu ON pu.id = t.performed_by_user_id
+          LEFT JOIN warehouses sw ON sw.id = t.source_warehouse_id
+          LEFT JOIN warehouses tw ON tw.id = t.target_warehouse_id
+          LEFT JOIN transaction_items ti ON ti.transaction_id = t.id
+          LEFT JOIN fruits f ON f.id = ti.fruit_id
+          WHERE ${where.join(' AND ')}
+          ORDER BY t.transaction_date DESC, b.id DESC
+          LIMIT 250`
       )
       .all(...params);
 

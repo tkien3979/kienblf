@@ -53,13 +53,16 @@ export function initDatabase() {
       sku TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       product_type TEXT NOT NULL CHECK (product_type IN ('normal', 'skin')),
+      fruit_category TEXT NOT NULL DEFAULT 'normal' CHECK (fruit_category IN ('normal', 'skin', 'new_update')),
       base_fruit_id INTEGER REFERENCES fruits(id),
       skin_name TEXT,
       image_url TEXT,
       description TEXT NOT NULL DEFAULT '',
       default_cost_price REAL NOT NULL DEFAULT 0 CHECK (default_cost_price >= 0),
       sale_price REAL NOT NULL DEFAULT 0 CHECK (sale_price >= 0),
+      stock_managed INTEGER NOT NULL DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'hidden')),
+      deleted_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -88,6 +91,8 @@ export function initDatabase() {
       transaction_date TEXT NOT NULL,
       vn_date TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'cancelled')),
+      updated_at TEXT,
       idempotency_key TEXT UNIQUE,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -115,7 +120,8 @@ export function initDatabase() {
       unit_sale_price REAL NOT NULL DEFAULT 0,
       line_revenue REAL NOT NULL DEFAULT 0,
       line_cost REAL NOT NULL DEFAULT 0,
-      line_profit REAL NOT NULL DEFAULT 0
+      line_profit REAL NOT NULL DEFAULT 0,
+      track_stock INTEGER NOT NULL DEFAULT 1
     );
 
     CREATE TABLE IF NOT EXISTS transaction_bills (
@@ -191,6 +197,23 @@ export function initDatabase() {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+
+  // Safe non-destructive migrations for existing databases
+  const ensureColumn = (table: string, column: string, definition: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+
+  ensureColumn('fruits', 'fruit_category', `TEXT NOT NULL DEFAULT 'normal'`);
+  ensureColumn('fruits', 'stock_managed', `INTEGER NOT NULL DEFAULT 1`);
+  ensureColumn('fruits', 'deleted_at', `TEXT`);
+  db.exec(`UPDATE fruits SET fruit_category = 'skin' WHERE product_type = 'skin' AND fruit_category = 'normal'`);
+
+  ensureColumn('transactions', 'status', `TEXT NOT NULL DEFAULT 'completed'`);
+  ensureColumn('transactions', 'updated_at', `TEXT`);
+  ensureColumn('transaction_items', 'track_stock', `INTEGER NOT NULL DEFAULT 1`);
 
   // Seed essential initial settings (no fake products or fake transactions)
   const insertSetting = db.prepare(

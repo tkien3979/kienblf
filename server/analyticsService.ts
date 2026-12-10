@@ -88,7 +88,8 @@ export function computeAnalyticsDashboard(
            COALESCE(SUM(CASE WHEN type = 'export' THEN total_quantity ELSE 0 END), 0) AS sold_qty,
            COALESCE(SUM(CASE WHEN type = 'import' THEN total_cost ELSE 0 END), 0) AS import_capital
          FROM transactions
-         WHERE vn_date >= ? AND vn_date <= ?`
+         WHERE vn_date >= ? AND vn_date <= ?
+           AND COALESCE(status, 'completed') = 'completed'`
       )
       .get(s, e) as {
       revenue: number;
@@ -113,7 +114,7 @@ export function computeAnalyticsDashboard(
          COALESCE(SUM(CASE WHEN f.product_type = 'skin' THEN wi.quantity ELSE 0 END), 0) AS skin_qty
        FROM warehouse_inventory wi
        JOIN warehouses w ON w.id = wi.warehouse_id AND w.status = 'active'
-       JOIN fruits f ON f.id = wi.fruit_id`
+       JOIN fruits f ON f.id = wi.fruit_id AND f.deleted_at IS NULL`
     )
     .get() as { total_qty: number; normal_qty: number; skin_qty: number };
 
@@ -141,6 +142,7 @@ export function computeAnalyticsDashboard(
          COALESCE(SUM(CASE WHEN type = 'export' THEN total_quantity ELSE 0 END), 0) AS soldQty
        FROM transactions
        WHERE vn_date >= ? AND vn_date <= ?
+         AND COALESCE(status, 'completed') = 'completed'
        GROUP BY vn_date
        ORDER BY vn_date ASC`
     )
@@ -211,6 +213,7 @@ export function computeAnalyticsDashboard(
        LEFT JOIN transactions t
          ON t.performed_by_user_id = u.id
         AND t.vn_date >= ? AND t.vn_date <= ?
+        AND COALESCE(t.status, 'completed') = 'completed'
        GROUP BY u.id
        ORDER BY revenue DESC, u.id ASC`
     )
@@ -225,20 +228,25 @@ export function computeAnalyticsDashboard(
          COALESCE((
            SELECT SUM(t.total_revenue) FROM transactions t
            WHERE t.type = 'export' AND t.source_warehouse_id = w.id
+             AND COALESCE(t.status, 'completed') = 'completed'
              AND t.vn_date >= ? AND t.vn_date <= ?
          ), 0) AS revenue,
          COALESCE((
            SELECT SUM(t.total_profit) FROM transactions t
            WHERE t.type = 'export' AND t.source_warehouse_id = w.id
+             AND COALESCE(t.status, 'completed') = 'completed'
              AND t.vn_date >= ? AND t.vn_date <= ?
          ), 0) AS profit,
          COALESCE((
            SELECT SUM(t.total_quantity) FROM transactions t
            WHERE t.type = 'export' AND t.source_warehouse_id = w.id
+             AND COALESCE(t.status, 'completed') = 'completed'
              AND t.vn_date >= ? AND t.vn_date <= ?
          ), 0) AS soldQty,
          COALESCE((
-           SELECT SUM(wi.quantity) FROM warehouse_inventory wi WHERE wi.warehouse_id = w.id
+           SELECT SUM(wi.quantity) FROM warehouse_inventory wi
+           JOIN fruits f ON f.id = wi.fruit_id AND f.deleted_at IS NULL
+           WHERE wi.warehouse_id = w.id
          ), 0) AS currentStock
        FROM warehouses w
        WHERE w.status = 'active'

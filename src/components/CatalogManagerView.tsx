@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Edit2, Eye, EyeOff, FolderPlus, Plus, X } from 'lucide-react';
+import { Edit2, Eye, EyeOff, FolderPlus, Plus, Trash2, X } from 'lucide-react';
 import { apiRequest, formatNumber, formatVnd } from '../lib/api';
-import type { FruitProduct, ProductStatus, ProductType } from '../types/app';
+import type { FruitCategory, FruitProduct, ProductStatus, ProductType } from '../types/app';
+import { ConfirmModal } from './ui/ConfirmModal';
 import { ImageDropzone } from './ui/ImageDropzone';
 import { ProductThumb } from './ui/ProductThumb';
 
@@ -10,15 +11,24 @@ interface CatalogManagerViewProps {
   onRefresh: () => void;
 }
 
+function getEffectiveCategory(item: FruitProduct): FruitCategory {
+  if (item.fruitCategory === 'skin' || item.fruitCategory === 'new_update' || item.fruitCategory === 'normal') {
+    return item.fruitCategory;
+  }
+  return item.productType === 'skin' ? 'skin' : 'normal';
+}
+
 export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManagerViewProps) {
   const [fruits, setFruits] = useState<FruitProduct[]>([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<FruitProduct | null>(null);
+  const [deletingFruit, setDeletingFruit] = useState<FruitProduct | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Form states
   const [name, setName] = useState('');
-  const [productType, setProductType] = useState<ProductType>('normal');
+  const [fruitCategory, setFruitCategory] = useState<FruitCategory>('normal');
   const [baseFruitId, setBaseFruitId] = useState<number | ''>('');
   const [skinName, setSkinName] = useState('');
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -49,7 +59,7 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
   function openCreate() {
     setEditing(null);
     setName('');
-    setProductType('normal');
+    setFruitCategory('normal');
     setBaseFruitId('');
     setSkinName('');
     setImageUrl(null);
@@ -64,7 +74,7 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
   function openEdit(item: FruitProduct) {
     setEditing(item);
     setName(item.name);
-    setProductType(item.productType);
+    setFruitCategory(getEffectiveCategory(item));
     setBaseFruitId(item.baseFruitId ?? '');
     setSkinName(item.skinName || '');
     setImageUrl(item.imageUrl);
@@ -81,8 +91,10 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
     setError(null);
     setSaving(true);
     try {
+      const productType: ProductType = fruitCategory === 'skin' ? 'skin' : 'normal';
       const payload = {
         name: name.trim(),
+        fruitCategory,
         productType,
         baseFruitId: productType === 'skin' && baseFruitId ? Number(baseFruitId) : null,
         skinName: productType === 'skin' ? skinName.trim() : null,
@@ -121,6 +133,18 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
       body: JSON.stringify({ status: nextStatus }),
     });
     onRefresh();
+  }
+
+  async function handleConfirmDelete() {
+    if (!deletingFruit) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/fruits/${deletingFruit.id}`, { method: 'DELETE' });
+      setDeletingFruit(null);
+      onRefresh();
+    } finally {
+      setDeleting(false);
+    }
   }
 
   return (
@@ -198,9 +222,26 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
                       </div>
                     </td>
                     <td className="py-3 px-4 text-xs">
-                      <span className={item.productType === 'skin' ? 'text-[#A78BFA]' : 'text-[#60A5FA]'}>
-                        {item.productType === 'skin' ? 'Skin trái' : 'Trái thường'}
-                      </span>
+                      {(() => {
+                        const cat = getEffectiveCategory(item);
+                        return (
+                          <span
+                            className={
+                              cat === 'skin'
+                                ? 'text-[#A78BFA]'
+                                : cat === 'new_update'
+                                  ? 'text-emerald-400'
+                                  : 'text-[#60A5FA]'
+                            }
+                          >
+                            {cat === 'skin'
+                              ? 'Trái có skin'
+                              : cat === 'new_update'
+                                ? 'Trái mới cập nhật'
+                                : 'Trái thường'}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4 font-mono text-xs text-slate-400">{item.sku}</td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
@@ -218,7 +259,7 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right">
-                      <div className="flex items-center justify-end gap-2">
+                      <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => openEdit(item)}
@@ -238,6 +279,14 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
                           ) : (
                             <Eye className="w-4 h-4" />
                           )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingFruit(item)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-500/10"
+                          title="Xóa sản phẩm"
+                        >
+                          <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     </td>
@@ -282,16 +331,16 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Loại sản phẩm
+                    Phân loại sản phẩm
                   </label>
                   <select
-                    disabled={Boolean(editing)}
-                    value={productType}
-                    onChange={(e) => setProductType(e.target.value as ProductType)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-[#0B0F19] border border-white/10 text-sm text-white focus:outline-none focus:border-[#8B5CF6] disabled:opacity-60"
+                    value={fruitCategory}
+                    onChange={(e) => setFruitCategory(e.target.value as FruitCategory)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-[#0B0F19] border border-white/10 text-sm text-white focus:outline-none focus:border-[#8B5CF6]"
                   >
                     <option value="normal">Trái thường</option>
-                    <option value="skin">Skin trái</option>
+                    <option value="skin">Trái có skin</option>
+                    <option value="new_update">Trái mới cập nhật</option>
                   </select>
                 </div>
 
@@ -312,7 +361,7 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  {productType === 'skin' ? 'Tên trái / Tên chính' : 'Tên trái'}
+                  {fruitCategory === 'skin' ? 'Tên trái / Tên chính' : 'Tên trái'}
                 </label>
                 <input
                   type="text"
@@ -324,7 +373,7 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
                 />
               </div>
 
-              {productType === 'skin' && (
+              {fruitCategory === 'skin' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -423,6 +472,17 @@ export function CatalogManagerView({ refreshTrigger, onRefresh }: CatalogManager
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deletingFruit)}
+        title="Xác nhận xóa sản phẩm"
+        description={`Bạn có chắc muốn xóa "${deletingFruit?.name}"? Toàn bộ lịch sử giao dịch và bill cũ vẫn được bảo toàn.`}
+        confirmLabel="Xóa sản phẩm"
+        danger
+        loading={deleting}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => setDeletingFruit(null)}
+      />
     </div>
   );
 }

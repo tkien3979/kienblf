@@ -1,8 +1,10 @@
 export type UserRole = 'admin' | 'staff';
 export type UserStatus = 'active' | 'locked';
 export type ProductType = 'normal' | 'skin';
+export type FruitCategory = 'normal' | 'skin' | 'new_update';
 export type ProductStatus = 'active' | 'hidden';
 export type TransactionType = 'import' | 'export' | 'transfer' | 'adjustment';
+export type TransactionStatus = 'completed' | 'cancelled';
 
 export interface AuthUser {
   id: number;
@@ -37,6 +39,7 @@ export interface FruitProduct {
   sku: string;
   name: string;
   productType: ProductType;
+  fruitCategory?: FruitCategory;
   baseFruitId: number | null;
   baseFruitName: string | null;
   skinName: string | null;
@@ -44,6 +47,7 @@ export interface FruitProduct {
   description: string;
   defaultCostPrice?: number; // ADMIN only — stripped on backend for staff
   salePrice: number;
+  stockManaged?: number;
   status: ProductStatus;
   totalQuantity: number;
   createdAt: string;
@@ -59,6 +63,7 @@ export interface WarehouseStockItem {
   sku: string;
   fruitName: string;
   productType: ProductType;
+  fruitCategory?: FruitCategory;
   baseFruitId: number | null;
   baseFruitName: string | null;
   skinName: string | null;
@@ -76,6 +81,7 @@ export interface TransactionRecord {
   id: number;
   code: string;
   type: TransactionType;
+  status?: TransactionStatus;
   sourceWarehouseId: number | null;
   sourceWarehouseName: string | null;
   targetWarehouseId: number | null;
@@ -93,6 +99,7 @@ export interface TransactionRecord {
   vnDate: string;
   note: string;
   createdAt: string;
+  updatedAt?: string | null;
   items: TransactionItemRecord[];
   bills: TransactionBillRecord[];
 }
@@ -103,6 +110,7 @@ export interface TransactionItemRecord {
   sku: string;
   fruitName: string;
   productType: ProductType;
+  fruitCategory?: FruitCategory;
   skinName: string | null;
   imageUrl: string | null;
   quantity: number;
@@ -118,6 +126,7 @@ export interface TransactionBillRecord {
   transactionId: number;
   transactionCode: string;
   transactionType: TransactionType;
+  transactionStatus?: TransactionStatus;
   vnDate: string;
   transactionDate: string;
   performedByName: string;

@@ -249,8 +249,13 @@ export function BillsView({ refreshTrigger, onRefresh }: BillsViewProps) {
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex items-end justify-between p-3">
                   <div>
-                    <p className="font-mono text-xs font-bold text-white">
-                      {bill.transactionCode}
+                    <p className="font-mono text-xs font-bold text-white flex items-center gap-2">
+                      <span>{bill.transactionCode}</span>
+                      {bill.transactionStatus === 'cancelled' && (
+                        <span className="text-[10px] font-sans font-semibold text-red-300 bg-red-950/80 px-1.5 py-0.5 rounded">
+                          GD đã hủy
+                        </span>
+                      )}
                     </p>
                     <p className="text-[11px] text-slate-300">
                       {formatVnDateTime(bill.transactionDate)}

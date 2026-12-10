@@ -7,10 +7,12 @@ import {
   FileImage,
   Flame,
   FolderPlus,
+  Grid2X2,
   LayoutDashboard,
   LogOut,
   Menu,
   MessageSquare,
+  PackagePlus,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -25,6 +27,8 @@ import { DashboardView } from './components/DashboardView';
 import { MasterWarehouseView } from './components/MasterWarehouseView';
 import { StaffWarehousesView } from './components/StaffWarehousesView';
 import { ProductTypeListView } from './components/ProductTypeListView';
+import { FruitListView } from './components/FruitListView';
+import { BaseFruitsView } from './components/BaseFruitsView';
 import { CatalogManagerView } from './components/CatalogManagerView';
 import { TransactionsView } from './components/TransactionsView';
 import { BillsView } from './components/BillsView';
@@ -43,10 +47,12 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'fruit-list', label: 'List Trái', icon: Grid2X2 },
   { id: 'master-warehouse', label: 'Kho Tổng', icon: Boxes },
   { id: 'staff-warehouses', label: 'Kho Nhân viên', icon: WarehouseIcon },
   { id: 'normal-fruits', label: 'Trái thường', icon: Flame },
   { id: 'skin-fruits', label: 'Skin trái', icon: Sparkles },
+  { id: 'base-fruits', label: 'Nhập Trái Gốc', icon: PackagePlus, adminOnly: true },
   { id: 'catalog', label: 'Quản lý danh mục', icon: FolderPlus, adminOnly: true },
   { id: 'transactions', label: 'Giao dịch', icon: ArrowLeftRight, adminOnly: true },
   { id: 'bills', label: 'Bill giao dịch', icon: FileImage, adminOnly: true },
@@ -407,6 +413,13 @@ export default function App() {
               refreshTrigger={refreshTrigger}
             />
           )}
+          {currentNav.id === 'fruit-list' && (
+            <FruitListView
+              user={user}
+              refreshTrigger={refreshTrigger}
+              onRefresh={triggerRefresh}
+            />
+          )}
           {currentNav.id === 'master-warehouse' && (
             <MasterWarehouseView user={user} refreshTrigger={refreshTrigger} />
           )}
@@ -430,6 +443,9 @@ export default function App() {
               productType="skin"
               refreshTrigger={refreshTrigger}
             />
+          )}
+          {currentNav.id === 'base-fruits' && isAdmin && (
+            <BaseFruitsView refreshTrigger={refreshTrigger} onRefresh={triggerRefresh} />
           )}
           {currentNav.id === 'catalog' && isAdmin && (
             <CatalogManagerView refreshTrigger={refreshTrigger} onRefresh={triggerRefresh} />
