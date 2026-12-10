@@ -8,7 +8,7 @@ import { initDatabase, UPLOADS_DIR } from './server/db.ts';
 import { verifyAuthToken, loadActiveUserById } from './server/auth.ts';
 import { registerApiRoutes } from './server/routes.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 initDatabase();
 
