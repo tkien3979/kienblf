@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import type { Express, Request, Response } from 'express';
 import multer from 'multer';
+import { v2 as cloudinary } from 'cloudinary';
 import {
-  UPLOADS_DIR,
   addAuditLog,
   addSystemNotification,
   db,
@@ -38,24 +37,7 @@ export type RealtimeBroadcaster = (
 const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const ALLOWED_UPLOAD_CATS = new Set(['fruits', 'bills', 'chat', 'avatars']);
 
-const storage = multer.diskStorage({
-  destination: (req, _file, cb) => {
-    const rawCat = String(req.query.category || 'fruits').toLowerCase();
-    const category = ALLOWED_UPLOAD_CATS.has(rawCat) ? rawCat : 'fruits';
-    const targetDir = path.resolve(UPLOADS_DIR, category);
-    if (!targetDir.startsWith(UPLOADS_DIR + path.sep)) {
-      cb(new Error('Invalid upload directory'), targetDir);
-      return;
-    }
-    fs.mkdirSync(targetDir, { recursive: true });
-    cb(null, targetDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const safeExt = ALLOWED_IMAGE_EXTS.has(ext) ? ext : '.png';
-    cb(null, `${crypto.randomUUID()}${safeExt}`);
-  },
-});
+const storage = multer.memoryStorage();
 
 const upload = multer({
   storage,
@@ -70,6 +52,92 @@ const upload = multer({
     cb(null, true);
   },
 });
+
+function isValidImageBuffer(buf: Buffer): boolean {
+  if (buf.length < 12) return false;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isJpg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isWebp =
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  return isPng || isJpg || isWebp;
+}
+
+function sanitizeImageUrl(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/uploads/') && !trimmed.includes('..')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function uploadBufferToCloudinary(
+  buffer: Buffer,
+  folder: string
+): Promise<{ secure_url: string; public_id: string }> {
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim();
+  const apiKey = process.env.CLOUDINARY_API_KEY?.trim();
+  const apiSecret = process.env.CLOUDINARY_API_SECRET?.trim();
+
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new Error(
+      'Chưa cấu hình đầy đủ biến môi trường Cloudinary (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET).'
+    );
+  }
+
+  cloudinary.config({
+    cloud_name: cloudName,
+    api_key: apiKey,
+    api_secret: apiSecret,
+    secure: true,
+  });
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder,
+        resource_type: 'image',
+        public_id: crypto.randomUUID(),
+        overwrite: false,
+      },
+      (error, result) => {
+        if (settled) return;
+        settled = true;
+        if (error) {
+          reject(new Error(error.message || 'Không thể tải ảnh lên Cloudinary.'));
+          return;
+        }
+        if (!result?.secure_url) {
+          reject(new Error('Cloudinary không trả về secure_url hợp lệ.'));
+          return;
+        }
+        resolve({
+          secure_url: result.secure_url,
+          public_id: result.public_id,
+        });
+      }
+    );
+
+    uploadStream.on('error', (streamErr: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(streamErr);
+    });
+
+    uploadStream.end(buffer);
+  });
+}
 
 function hasEnvAdminPasscode(): boolean {
   return Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
@@ -273,32 +341,53 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
   });
 
   // ===========================================================================
-  // 2. FILE UPLOAD (REAL LOCAL STORAGE WITH PATH PROTECTION)
+  // 2. FILE UPLOAD (CLOUDINARY STREAM STORAGE WITH RBAC & VALIDATION)
   // ===========================================================================
   app.post('/api/upload', requireAuth, (req: AuthRequest, res: Response) => {
-    const rawCat = String(req.query.category || 'fruits').toLowerCase();
+    const rawCat = req.query.category ? String(req.query.category).toLowerCase().trim() : 'fruits';
+    if (!ALLOWED_UPLOAD_CATS.has(rawCat)) {
+      res.status(400).json({ error: 'Danh mục ảnh không hợp lệ (chỉ hỗ trợ fruits, bills, chat, avatars).' });
+      return;
+    }
+
     // Staff can upload only chat images or their own avatar; only ADMIN uploads fruit/bill images
     if ((rawCat === 'fruits' || rawCat === 'bills') && req.user?.role !== 'admin') {
       res.status(403).json({ error: 'Chỉ ADMIN mới có quyền tải lên ảnh sản phẩm hoặc bill.' });
       return;
     }
 
-    upload.single('file')(req, res, (err) => {
+    upload.single('file')(req, res, async (err) => {
       if (err) {
         res.status(400).json({ error: err.message || 'Lỗi tải ảnh lên.' });
         return;
       }
-      if (!req.file) {
+      if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
         res.status(400).json({ error: 'Vui lòng chọn tệp hình ảnh.' });
         return;
       }
-      const safeCat = ALLOWED_UPLOAD_CATS.has(rawCat) ? rawCat : 'fruits';
-      const url = `/uploads/${safeCat}/${req.file.filename}`;
-      res.json({
-        url,
-        originalFilename: req.file.originalname,
-        size: req.file.size,
-      });
+      if (!isValidImageBuffer(req.file.buffer)) {
+        res.status(400).json({
+          error: 'Nội dung tệp không phải hình ảnh PNG, JPG, JPEG hoặc WEBP hợp lệ.',
+        });
+        return;
+      }
+
+      try {
+        const uploaded = await uploadBufferToCloudinary(req.file.buffer, rawCat);
+        res.json({
+          url: uploaded.secure_url,
+          publicId: uploaded.public_id,
+          originalFilename: req.file.originalname,
+          size: req.file.size,
+        });
+      } catch (uploadErr: unknown) {
+        res.status(500).json({
+          error:
+            uploadErr instanceof Error
+              ? uploadErr.message
+              : 'Lỗi tải ảnh lên Cloudinary.',
+        });
+      }
     });
   });
 
@@ -610,7 +699,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
       const productType = req.body?.productType === 'skin' ? 'skin' : 'normal';
       const baseFruitId = req.body?.baseFruitId ? Number(req.body.baseFruitId) : null;
       const skinName = req.body?.skinName ? String(req.body.skinName).trim() : null;
-      const imageUrl = req.body?.imageUrl ? String(req.body.imageUrl).trim() : null;
+      const imageUrl = sanitizeImageUrl(req.body?.imageUrl);
       const description = String(req.body?.description || '').trim();
       const defaultCostPrice = Number(req.body?.defaultCostPrice ?? 0);
       const salePrice = Number(req.body?.salePrice ?? 0);
@@ -695,7 +784,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     const name = req.body?.name !== undefined ? String(req.body.name).trim() : null;
     const skinName = req.body?.skinName !== undefined ? String(req.body.skinName).trim() : undefined;
     const baseFruitId = req.body?.baseFruitId !== undefined ? (req.body.baseFruitId ? Number(req.body.baseFruitId) : null) : undefined;
-    const imageUrl = req.body?.imageUrl !== undefined ? (req.body.imageUrl ? String(req.body.imageUrl).trim() : null) : undefined;
+    const imageUrl = req.body?.imageUrl !== undefined ? sanitizeImageUrl(req.body.imageUrl) : undefined;
     const description = req.body?.description !== undefined ? String(req.body.description).trim() : null;
     const defaultCostPrice = req.body?.defaultCostPrice !== undefined ? Number(req.body.defaultCostPrice) : null;
     const salePrice = req.body?.salePrice !== undefined ? Number(req.body.salePrice) : null;
@@ -835,7 +924,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         createdByUserId: req.user!.id,
         transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
         note: req.body?.note ? String(req.body.note) : '',
-        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billImageUrl: sanitizeImageUrl(req.body?.billImageUrl),
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
@@ -857,7 +946,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         createdByUserId: req.user!.id,
         transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
         note: req.body?.note ? String(req.body.note) : '',
-        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billImageUrl: sanitizeImageUrl(req.body?.billImageUrl),
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
@@ -879,7 +968,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         createdByUserId: req.user!.id,
         transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
         note: req.body?.note ? String(req.body.note) : '',
-        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billImageUrl: sanitizeImageUrl(req.body?.billImageUrl),
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
@@ -901,7 +990,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
         createdByUserId: req.user!.id,
         transactionDate: req.body?.transactionDate ? String(req.body.transactionDate) : undefined,
         note: String(req.body?.note || ''),
-        billImageUrl: req.body?.billImageUrl ? String(req.body.billImageUrl) : null,
+        billImageUrl: sanitizeImageUrl(req.body?.billImageUrl),
         billFilename: req.body?.billFilename ? String(req.body.billFilename) : null,
         idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
       });
@@ -995,12 +1084,12 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
 
   app.post('/api/bills/:transactionId', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
     const transactionId = Number(req.params.transactionId);
-    const imageUrl = String(req.body?.imageUrl || '').trim();
+    const imageUrl = sanitizeImageUrl(req.body?.imageUrl);
     const originalFilename = String(req.body?.originalFilename || 'bill.png').trim();
     const note = String(req.body?.note || '').trim();
 
     if (!imageUrl) {
-      res.status(400).json({ error: 'Vui lòng tải lên hình ảnh bill.' });
+      res.status(400).json({ error: 'Vui lòng tải lên hình ảnh bill hợp lệ.' });
       return;
     }
 
@@ -1074,7 +1163,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
       const username = String(req.body?.username || '').trim().toLowerCase();
       const displayName = String(req.body?.displayName || '').trim();
       const password = String(req.body?.password || '');
-      const avatarUrl = req.body?.avatarUrl ? String(req.body.avatarUrl).trim() : null;
+      const avatarUrl = sanitizeImageUrl(req.body?.avatarUrl);
       const createWarehouse = Boolean(req.body?.createWarehouse);
       const warehouseName = String(req.body?.warehouseName || `Kho ${displayName}`).trim();
 
@@ -1155,7 +1244,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
     }
 
     const displayName = req.body?.displayName !== undefined ? String(req.body.displayName).trim() : null;
-    const avatarUrl = req.body?.avatarUrl !== undefined ? (req.body.avatarUrl ? String(req.body.avatarUrl).trim() : null) : undefined;
+    const avatarUrl = req.body?.avatarUrl !== undefined ? sanitizeImageUrl(req.body.avatarUrl) : undefined;
     const status = req.body?.status === 'active' || req.body?.status === 'locked' ? req.body.status : null;
 
     if (target.role === 'admin' && status === 'locked') {
@@ -1366,7 +1455,7 @@ export function registerApiRoutes(app: Express, broadcast: RealtimeBroadcaster) 
   app.post('/api/chat/rooms/:roomId/messages', requireAuth, (req: AuthRequest, res: Response) => {
     const roomId = Number(req.params.roomId);
     const content = String(req.body?.content || '').trim();
-    const imageUrl = req.body?.imageUrl ? String(req.body.imageUrl).trim() : null;
+    const imageUrl = sanitizeImageUrl(req.body?.imageUrl);
 
     if (!content && !imageUrl) {
       res.status(400).json({ error: 'Nội dung tin nhắn không được để trống.' });

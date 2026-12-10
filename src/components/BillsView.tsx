@@ -111,6 +111,36 @@ export function BillsView({ refreshTrigger, onRefresh }: BillsViewProps) {
     }
   }
 
+  async function handleDownloadBill(
+    e: React.MouseEvent<HTMLAnchorElement>,
+    bill: TransactionBillRecord
+  ) {
+    e.preventDefault();
+    const filename = bill.originalFilename || `${bill.transactionCode}.png`;
+    try {
+      const response = await fetch(bill.imageUrl);
+      if (!response.ok) throw new Error('Download failed');
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      const fallback = document.createElement('a');
+      fallback.href = bill.imageUrl;
+      fallback.target = '_blank';
+      fallback.rel = 'noopener noreferrer';
+      fallback.download = filename;
+      document.body.appendChild(fallback);
+      fallback.click();
+      fallback.remove();
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-white/[0.06]">
@@ -300,6 +330,7 @@ export function BillsView({ refreshTrigger, onRefresh }: BillsViewProps) {
                   <a
                     href={bill.imageUrl}
                     download={bill.originalFilename || `${bill.transactionCode}.png`}
+                    onClick={(e) => void handleDownloadBill(e, bill)}
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-[#8B5CF6] hover:text-purple-300"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -341,6 +372,7 @@ export function BillsView({ refreshTrigger, onRefresh }: BillsViewProps) {
                 <a
                   href={zoomedBill.imageUrl}
                   download={zoomedBill.originalFilename || `${zoomedBill.transactionCode}.png`}
+                  onClick={(e) => void handleDownloadBill(e, zoomedBill)}
                   className="px-3 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-xs font-semibold flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" />
