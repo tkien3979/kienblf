@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db } from './db.ts';
+import { queryOne } from './db.ts';
 import type { AuthUser, UserRole, UserStatus } from '../src/types/app.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -64,29 +64,26 @@ export function verifyAuthToken(token: string): TokenPayload | null {
   }
 }
 
-export function loadActiveUserById(userId: number): AuthUser | null {
-  const row = db
-    .prepare(
-      `SELECT u.id, u.username, u.display_name, u.role, u.avatar_url, u.status, u.created_at,
-              w.id AS warehouse_id, w.name AS warehouse_name
-       FROM users u
-       LEFT JOIN warehouses w ON w.owner_user_id = u.id AND w.status = 'active'
-       WHERE u.id = ?
-       LIMIT 1`
-    )
-    .get(userId) as
-    | {
-        id: number;
-        username: string;
-        display_name: string;
-        role: UserRole;
-        avatar_url: string | null;
-        status: UserStatus;
-        created_at: string;
-        warehouse_id: number | null;
-        warehouse_name: string | null;
-      }
-    | undefined;
+export async function loadActiveUserById(userId: number): Promise<AuthUser | null> {
+  const row = await queryOne<{
+    id: number;
+    username: string;
+    display_name: string;
+    role: UserRole;
+    avatar_url: string | null;
+    status: UserStatus;
+    created_at: string;
+    warehouse_id: number | null;
+    warehouse_name: string | null;
+  }>(
+    `SELECT u.id, u.username, u.display_name, u.role, u.avatar_url, u.status, u.created_at,
+            w.id AS warehouse_id, w.name AS warehouse_name
+     FROM users u
+     LEFT JOIN warehouses w ON w.owner_user_id = u.id AND w.status = 'active'
+     WHERE u.id = $1
+     LIMIT 1`,
+    [userId]
+  );
 
   if (!row || row.status !== 'active') return null;
 
@@ -103,25 +100,29 @@ export function loadActiveUserById(userId: number): AuthUser | null {
   };
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Vui lòng đăng nhập để tiếp tục.' });
-    return;
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Vui lòng đăng nhập để tiếp tục.' });
+      return;
+    }
+    const token = authHeader.slice('Bearer '.length).trim();
+    const payload = verifyAuthToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ.' });
+      return;
+    }
+    const user = await loadActiveUserById(payload.uid);
+    if (!user) {
+      res.status(403).json({ error: 'Tài khoản không tồn tại hoặc đã bị khóa.' });
+      return;
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    next(err);
   }
-  const token = authHeader.slice('Bearer '.length).trim();
-  const payload = verifyAuthToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn hoặc không hợp lệ.' });
-    return;
-  }
-  const user = loadActiveUserById(payload.uid);
-  if (!user) {
-    res.status(403).json({ error: 'Tài khoản không tồn tại hoặc đã bị khóa.' });
-    return;
-  }
-  req.user = user;
-  next();
 }
 
 export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction) {

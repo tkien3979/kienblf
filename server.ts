@@ -10,13 +10,15 @@ import { registerApiRoutes } from './server/routes.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
-initDatabase();
+await initDatabase();
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-// Serve uploaded images safely
-app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+// Preserve legacy local upload serving if directory exists on disk
+if (fs.existsSync(UPLOADS_DIR)) {
+  app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+}
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
@@ -52,34 +54,38 @@ function broadcastEvent(event: string, payload: unknown, targetUserIds?: number[
   }
 }
 
-server.on('upgrade', (request, socket, head) => {
-  const host = request.headers.host || 'localhost';
-  const url = new URL(request.url || '/', `http://${host}`);
-  if (url.pathname !== '/ws') {
-    socket.destroy();
-    return;
-  }
+server.on('upgrade', async (request, socket, head) => {
+  try {
+    const host = request.headers.host || 'localhost';
+    const url = new URL(request.url || '/', `http://${host}`);
+    if (url.pathname !== '/ws') {
+      socket.destroy();
+      return;
+    }
 
-  const token = url.searchParams.get('token') || '';
-  const payload = verifyAuthToken(token);
-  if (!payload) {
-    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-    socket.destroy();
-    return;
-  }
+    const token = url.searchParams.get('token') || '';
+    const payload = verifyAuthToken(token);
+    if (!payload) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
 
-  const user = loadActiveUserById(payload.uid);
-  if (!user) {
-    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-    socket.destroy();
-    return;
-  }
+    const user = await loadActiveUserById(payload.uid);
+    if (!user) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
 
-  wss.handleUpgrade(request, socket, head, (ws) => {
-    const authed = ws as AuthedSocket;
-    authed.userId = user.id;
-    wss.emit('connection', authed, request);
-  });
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      const authed = ws as AuthedSocket;
+      authed.userId = user.id;
+      wss.emit('connection', authed, request);
+    });
+  } catch {
+    socket.destroy();
+  }
 });
 
 wss.on('connection', (ws: AuthedSocket) => {

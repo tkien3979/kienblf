@@ -1,28 +1,47 @@
-import { db, addAuditLog, addSystemNotification, nowIso, toVnDate } from './db.ts';
+import type { PoolClient } from 'pg';
+import {
+  addAuditLog,
+  addSystemNotification,
+  execute,
+  nowIso,
+  query,
+  queryOne,
+  toVnDate,
+  withLockedTransaction,
+} from './db.ts';
 
-function generateTxCode(vnDate: string): string {
+async function generateTxCode(vnDate: string, client: PoolClient): Promise<string> {
   const compact = vnDate.replace(/-/g, '');
-  const countRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM transactions WHERE vn_date = ?`)
-    .get(vnDate) as { cnt: number };
+  const countRow = await queryOne<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM transactions WHERE vn_date = $1`,
+    [vnDate],
+    client
+  );
   let seq = (countRow?.cnt ?? 0) + 1;
   let candidate = `GD-${compact}-${String(seq).padStart(4, '0')}`;
-  const checkStmt = db.prepare(`SELECT 1 FROM transactions WHERE code = ? LIMIT 1`);
-  while (checkStmt.get(candidate)) {
+  while (
+    await queryOne(`SELECT 1 FROM transactions WHERE code = $1 LIMIT 1`, [candidate], client)
+  ) {
     seq += 1;
     candidate = `GD-${compact}-${String(seq).padStart(4, '0')}`;
   }
   return candidate;
 }
 
-export function generateUniqueFruitSku(prefix: string): string {
-  const maxRow = db
-    .prepare(`SELECT COALESCE(MAX(id), 0) AS maxId FROM fruits`)
-    .get() as { maxId: number };
-  let num = (maxRow?.maxId ?? 0) + 1;
+export async function generateUniqueFruitSku(
+  prefix: string,
+  client?: PoolClient
+): Promise<string> {
+  const maxRow = await queryOne<{ max_id: number }>(
+    `SELECT COALESCE(MAX(id), 0) AS max_id FROM fruits`,
+    [],
+    client
+  );
+  let num = (maxRow?.max_id ?? 0) + 1;
   let candidate = `${prefix}-${String(num).padStart(4, '0')}`;
-  const checkStmt = db.prepare(`SELECT 1 FROM fruits WHERE sku = ? LIMIT 1`);
-  while (checkStmt.get(candidate)) {
+  while (
+    await queryOne(`SELECT 1 FROM fruits WHERE sku = $1 LIMIT 1`, [candidate], client)
+  ) {
     num += 1;
     candidate = `${prefix}-${String(num).padStart(4, '0')}`;
   }
@@ -119,38 +138,32 @@ interface FruitRow {
   stock_managed: number;
 }
 
-function runInImmediateTx<T>(fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-function checkIdempotency(idempotencyKey?: string | null): number | null {
+async function checkIdempotency(
+  idempotencyKey: string | null | undefined,
+  client: PoolClient
+): Promise<number | null> {
   if (!idempotencyKey) return null;
-  const existing = db
-    .prepare(`SELECT id FROM transactions WHERE idempotency_key = ? LIMIT 1`)
-    .get(idempotencyKey) as { id: number } | undefined;
+  const existing = await queryOne<{ id: number }>(
+    `SELECT id FROM transactions WHERE idempotency_key = $1 LIMIT 1`,
+    [idempotencyKey],
+    client
+  );
   return existing ? existing.id : null;
 }
 
-function resolveOrCreateFruit(
+async function resolveOrCreateFruit(
   input: FruitResolutionInput,
   mode: 'import' | 'export' | 'transfer' | 'adjustment',
-  allowCreate: boolean
-): { fruit: FruitRow; createdNow: boolean } {
+  allowCreate: boolean,
+  client: PoolClient
+): Promise<{ fruit: FruitRow; createdNow: boolean }> {
   if (input.fruitId && Number.isFinite(Number(input.fruitId)) && Number(input.fruitId) > 0) {
-    const existing = db
-      .prepare(
-        `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
-         FROM fruits WHERE id = ? AND deleted_at IS NULL`
-      )
-      .get(Number(input.fruitId)) as FruitRow | undefined;
+    const existing = await queryOne<FruitRow>(
+      `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
+       FROM fruits WHERE id = $1 AND deleted_at IS NULL`,
+      [Number(input.fruitId)],
+      client
+    );
     if (existing) {
       return { fruit: existing, createdNow: false };
     }
@@ -175,42 +188,41 @@ function resolveOrCreateFruit(
     fruitCategory === 'skin' ? 'skin' : input.productType === 'skin' ? 'skin' : 'normal';
   const skinName = productType === 'skin' ? (input.skinName || '').trim() || rawName : null;
 
-  // Try matching existing active non-deleted fruit by exact name (and skinName if skin)
   let matched: FruitRow | undefined;
   if (productType === 'skin' && skinName) {
-    matched = db
-      .prepare(
-        `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
-         FROM fruits
-         WHERE deleted_at IS NULL
-           AND product_type = 'skin'
-           AND LOWER(TRIM(name)) = LOWER(?)
-           AND LOWER(TRIM(COALESCE(skin_name, ''))) = LOWER(?)
-         LIMIT 1`
-      )
-      .get(rawName, skinName) as FruitRow | undefined;
+    matched = await queryOne<FruitRow>(
+      `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
+       FROM fruits
+       WHERE deleted_at IS NULL
+         AND product_type = 'skin'
+         AND LOWER(TRIM(name)) = LOWER($1)
+         AND LOWER(TRIM(COALESCE(skin_name, ''))) = LOWER($2)
+       LIMIT 1`,
+      [rawName, skinName],
+      client
+    );
   }
   if (!matched) {
-    matched = db
-      .prepare(
-        `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
-         FROM fruits
-         WHERE deleted_at IS NULL
-           AND LOWER(TRIM(name)) = LOWER(?)
-           AND product_type = ?
-         LIMIT 1`
-      )
-      .get(rawName, productType) as FruitRow | undefined;
+    matched = await queryOne<FruitRow>(
+      `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
+       FROM fruits
+       WHERE deleted_at IS NULL
+         AND LOWER(TRIM(name)) = LOWER($1)
+         AND product_type = $2
+       LIMIT 1`,
+      [rawName, productType],
+      client
+    );
   }
   if (!matched && !input.productType && !input.fruitCategory) {
-    matched = db
-      .prepare(
-        `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
-         FROM fruits
-         WHERE deleted_at IS NULL AND LOWER(TRIM(name)) = LOWER(?)
-         LIMIT 1`
-      )
-      .get(rawName) as FruitRow | undefined;
+    matched = await queryOne<FruitRow>(
+      `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
+       FROM fruits
+       WHERE deleted_at IS NULL AND LOWER(TRIM(name)) = LOWER($1)
+       LIMIT 1`,
+      [rawName],
+      client
+    );
   }
 
   if (matched) {
@@ -218,69 +230,72 @@ function resolveOrCreateFruit(
   }
 
   if (!allowCreate) {
-    throw new Error(`Không tìm thấy sản phẩm "${rawName}" trong kho để ${mode === 'transfer' ? 'chuyển kho' : 'xử lý'}.`);
+    throw new Error(
+      `Không tìm thấy sản phẩm "${rawName}" trong kho để ${mode === 'transfer' ? 'chuyển kho' : 'xử lý'}.`
+    );
   }
 
   const prefix = productType === 'skin' ? 'SKN' : fruitCategory === 'new_update' ? 'UPD' : 'FRT';
-  const sku = generateUniqueFruitSku(prefix);
+  const sku = await generateUniqueFruitSku(prefix, client);
   const now = nowIso();
   const cost = Math.max(0, Number(input.defaultCostPrice ?? 0) || 0);
   const sale = Math.max(0, Number(input.salePrice ?? 0) || 0);
   const stockManaged = mode === 'export' ? 0 : 1;
 
-  const info = db
-    .prepare(
-      `INSERT INTO fruits (
-         sku, name, product_type, fruit_category, base_fruit_id, skin_name, image_url,
-         description, default_cost_price, sale_price, stock_managed, status, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, NULL, ?, NULL, '', ?, ?, ?, 'active', ?, ?)`
-    )
-    .run(sku, rawName, productType, fruitCategory, skinName, cost, sale, stockManaged, now, now);
+  const created = await queryOne<FruitRow>(
+    `INSERT INTO fruits (
+       sku, name, product_type, fruit_category, base_fruit_id, skin_name, image_url,
+       description, default_cost_price, sale_price, stock_managed, status, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, NULL, $5, NULL, '', $6, $7, $8, 'active', $9, $10)
+     RETURNING id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed`,
+    [sku, rawName, productType, fruitCategory, skinName, cost, sale, stockManaged, now, now],
+    client
+  );
 
-  const newId = Number(info.lastInsertRowid);
-  const created = db
-    .prepare(
-      `SELECT id, name, product_type, fruit_category, skin_name, default_cost_price, sale_price, stock_managed
-       FROM fruits WHERE id = ?`
-    )
-    .get(newId) as unknown as FruitRow;
+  if (!created) {
+    throw new Error('Không thể tạo sản phẩm mới.');
+  }
 
   return { fruit: created, createdNow: true };
 }
 
-function consumeFifoBatches(
+async function consumeFifoBatches(
   warehouseId: number,
   fruitId: number,
   quantityNeeded: number,
   fallbackUnitCost: number,
-  recordedAtIso: string
-): { totalCost: number; consumedBatches: Array<{ unitCost: number; quantity: number; createdAt: string }> } {
+  recordedAtIso: string,
+  client: PoolClient
+): Promise<{
+  totalCost: number;
+  consumedBatches: Array<{ unitCost: number; quantity: number; createdAt: string }>;
+}> {
   let remaining = quantityNeeded;
   let totalCost = 0;
   const consumedBatches: Array<{ unitCost: number; quantity: number; createdAt: string }> = [];
 
-  const batches = db
-    .prepare(
-      `SELECT id, remaining_quantity, unit_cost, created_at
-       FROM inventory_batches
-       WHERE warehouse_id = ? AND fruit_id = ? AND remaining_quantity > 0
-       ORDER BY created_at ASC, id ASC`
-    )
-    .all(warehouseId, fruitId) as Array<{
+  const batches = await query<{
     id: number;
     remaining_quantity: number;
     unit_cost: number;
     created_at: string;
-  }>;
-
-  const updateBatch = db.prepare(
-    `UPDATE inventory_batches SET remaining_quantity = remaining_quantity - ? WHERE id = ?`
+  }>(
+    `SELECT id, remaining_quantity, unit_cost, created_at
+     FROM inventory_batches
+     WHERE warehouse_id = $1 AND fruit_id = $2 AND remaining_quantity > 0
+     ORDER BY created_at ASC, id ASC`,
+    [warehouseId, fruitId],
+    client
   );
 
   for (const batch of batches) {
     if (remaining <= 0) break;
     const take = Math.min(remaining, batch.remaining_quantity);
-    updateBatch.run(take, batch.id);
+    await execute(
+      `UPDATE inventory_batches SET remaining_quantity = remaining_quantity - $1 WHERE id = $2`,
+      [take, batch.id],
+      client
+    );
     totalCost += take * batch.unit_cost;
     consumedBatches.push({
       unitCost: batch.unit_cost,
@@ -302,7 +317,7 @@ function consumeFifoBatches(
   return { totalCost, consumedBatches };
 }
 
-export function executeImportTransaction(input: ImportInput) {
+export async function executeImportTransaction(input: ImportInput) {
   if (!Number.isInteger(input.quantity) || input.quantity <= 0) {
     throw new Error('Số lượng nhập phải là số nguyên dương.');
   }
@@ -310,18 +325,20 @@ export function executeImportTransaction(input: ImportInput) {
     throw new Error('Giá nhập không hợp lệ.');
   }
 
-  return runInImmediateTx(() => {
-    const dupId = checkIdempotency(input.idempotencyKey);
+  return withLockedTransaction(async (client) => {
+    const dupId = await checkIdempotency(input.idempotencyKey, client);
     if (dupId !== null) {
       return { transactionId: dupId, deduplicated: true, fruitCreated: false };
     }
 
-    const wh = db
-      .prepare(`SELECT id, name FROM warehouses WHERE id = ? AND status = 'active'`)
-      .get(input.targetWarehouseId) as { id: number; name: string } | undefined;
+    const wh = await queryOne<{ id: number; name: string }>(
+      `SELECT id, name FROM warehouses WHERE id = $1 AND status = 'active'`,
+      [input.targetWarehouseId],
+      client
+    );
     if (!wh) throw new Error('Kho nhận hàng không tồn tại hoặc đã ngừng hoạt động.');
 
-    const { fruit, createdNow } = resolveOrCreateFruit(
+    const { fruit, createdNow } = await resolveOrCreateFruit(
       {
         fruitId: input.fruitId,
         fruitName: input.fruitName,
@@ -332,37 +349,39 @@ export function executeImportTransaction(input: ImportInput) {
         salePrice: input.salePrice ?? input.unitCost,
       },
       'import',
-      true
+      true,
+      client
     );
 
-    const performer = db
-      .prepare(`SELECT id FROM users WHERE id = ?`)
-      .get(input.performedByUserId) as { id: number } | undefined;
+    const performer = await queryOne<{ id: number }>(
+      `SELECT id FROM users WHERE id = $1`,
+      [input.performedByUserId],
+      client
+    );
     if (!performer) throw new Error('Nhân viên thực hiện không hợp lệ.');
 
-    // Importing stock upgrades an untracked free-text product to stock-managed
     if (fruit.stock_managed === 0) {
-      db.prepare(`UPDATE fruits SET stock_managed = 1, updated_at = ? WHERE id = ?`).run(
-        nowIso(),
-        fruit.id
+      await execute(
+        `UPDATE fruits SET stock_managed = 1, updated_at = $1 WHERE id = $2`,
+        [nowIso(), fruit.id],
+        client
       );
     }
 
     const txDate = input.transactionDate ? new Date(input.transactionDate).toISOString() : nowIso();
     const vnDate = toVnDate(txDate);
-    const code = generateTxCode(vnDate);
+    const code = await generateTxCode(vnDate, client);
     const createdAt = nowIso();
 
-    const txInfo = db
-      .prepare(
-        `INSERT INTO transactions (
-           code, type, source_warehouse_id, target_warehouse_id,
-           performed_by_user_id, created_by_user_id, total_quantity,
-           total_revenue, total_cost, total_profit,
-           transaction_date, vn_date, note, status, idempotency_key, created_at
-         ) VALUES (?, 'import', NULL, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 'completed', ?, ?)`
-      )
-      .run(
+    const txRow = await queryOne<{ id: number }>(
+      `INSERT INTO transactions (
+         code, type, source_warehouse_id, target_warehouse_id,
+         performed_by_user_id, created_by_user_id, total_quantity,
+         total_revenue, total_cost, total_profit,
+         transaction_date, vn_date, note, status, idempotency_key, created_at
+       ) VALUES ($1, 'import', NULL, $2, $3, $4, $5, 0, $6, 0, $7, $8, $9, 'completed', $10, $11)
+       RETURNING id`,
+      [
         code,
         wh.id,
         input.performedByUserId,
@@ -373,50 +392,60 @@ export function executeImportTransaction(input: ImportInput) {
         vnDate,
         input.note || '',
         input.idempotencyKey || null,
-        createdAt
-      );
+        createdAt,
+      ],
+      client
+    );
 
-    const txId = Number(txInfo.lastInsertRowid);
+    const txId = Number(txRow!.id);
 
-    db.prepare(
+    await execute(
       `INSERT INTO transaction_items (
          transaction_id, fruit_id, quantity, unit_cost, unit_sale_price,
          line_revenue, line_cost, line_profit, track_stock
-       ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, 1)`
-    ).run(
-      txId,
-      fruit.id,
-      input.quantity,
-      input.unitCost,
-      input.salePrice ?? fruit.sale_price,
-      input.quantity * input.unitCost
+       ) VALUES ($1, $2, $3, $4, $5, 0, $6, 0, 1)`,
+      [
+        txId,
+        fruit.id,
+        input.quantity,
+        input.unitCost,
+        input.salePrice ?? fruit.sale_price,
+        input.quantity * input.unitCost,
+      ],
+      client
     );
 
-    db.prepare(
+    await execute(
       `INSERT INTO inventory_batches (
          warehouse_id, fruit_id, initial_quantity, remaining_quantity,
          unit_cost, source_transaction_id, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(wh.id, fruit.id, input.quantity, input.quantity, input.unitCost, txId, txDate);
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [wh.id, fruit.id, input.quantity, input.quantity, input.unitCost, txId, txDate],
+      client
+    );
 
-    db.prepare(
+    await execute(
       `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(warehouse_id, fruit_id)
-       DO UPDATE SET quantity = quantity + excluded.quantity, updated_at = excluded.updated_at`
-    ).run(wh.id, fruit.id, input.quantity, createdAt);
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (warehouse_id, fruit_id)
+       DO UPDATE SET quantity = warehouse_inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at`,
+      [wh.id, fruit.id, input.quantity, createdAt],
+      client
+    );
 
     if (input.billImageUrl) {
-      db.prepare(
+      await execute(
         `INSERT INTO transaction_bills (transaction_id, image_url, original_filename, uploaded_by_user_id, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
-        txId,
-        input.billImageUrl,
-        input.billFilename || 'bill-nhap.png',
-        input.createdByUserId,
-        input.note || '',
-        createdAt
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          txId,
+          input.billImageUrl,
+          input.billFilename || 'bill-nhap.png',
+          input.createdByUserId,
+          input.note || '',
+          createdAt,
+        ],
+        client
       );
     }
 
@@ -424,19 +453,20 @@ export function executeImportTransaction(input: ImportInput) {
       fruit.product_type === 'skin' && fruit.skin_name
         ? `${fruit.name} (${fruit.skin_name})`
         : fruit.name;
-    addAuditLog(
+    await addAuditLog(
       input.createdByUserId,
       'IMPORT_STOCK',
       'transaction',
       code,
-      `Nhập ${input.quantity} ${label} vào ${wh.name}`
+      `Nhập ${input.quantity} ${label} vào ${wh.name}`,
+      client
     );
 
     return { transactionId: txId, code, deduplicated: false, fruitCreated: createdNow };
   });
 }
 
-export function executeExportTransaction(input: ExportInput) {
+export async function executeExportTransaction(input: ExportInput) {
   if (!Number.isInteger(input.quantity) || input.quantity <= 0) {
     throw new Error('Số lượng bán phải là số nguyên dương.');
   }
@@ -444,15 +474,17 @@ export function executeExportTransaction(input: ExportInput) {
     throw new Error('Giá bán không hợp lệ.');
   }
 
-  return runInImmediateTx(() => {
-    const dupId = checkIdempotency(input.idempotencyKey);
+  return withLockedTransaction(async (client) => {
+    const dupId = await checkIdempotency(input.idempotencyKey, client);
     if (dupId !== null) {
       return { transactionId: dupId, deduplicated: true, fruitCreated: false };
     }
 
-    const wh = db
-      .prepare(`SELECT id, name FROM warehouses WHERE id = ? AND status = 'active'`)
-      .get(input.sourceWarehouseId) as { id: number; name: string } | undefined;
+    const wh = await queryOne<{ id: number; name: string }>(
+      `SELECT id, name FROM warehouses WHERE id = $1 AND status = 'active'`,
+      [input.sourceWarehouseId],
+      client
+    );
     if (!wh) throw new Error('Kho xuất hàng không tồn tại hoặc đã ngừng hoạt động.');
 
     const explicitCost =
@@ -460,7 +492,7 @@ export function executeExportTransaction(input: ExportInput) {
         ? Math.max(0, Number(input.unitCost))
         : undefined;
 
-    const { fruit, createdNow } = resolveOrCreateFruit(
+    const { fruit, createdNow } = await resolveOrCreateFruit(
       {
         fruitId: input.fruitId,
         fruitName: input.fruitName,
@@ -471,17 +503,22 @@ export function executeExportTransaction(input: ExportInput) {
         salePrice: input.unitSalePrice,
       },
       'export',
-      true
+      true,
+      client
     );
 
-    const performer = db
-      .prepare(`SELECT id, display_name FROM users WHERE id = ? AND status = 'active'`)
-      .get(input.performedByUserId) as { id: number; display_name: string } | undefined;
+    const performer = await queryOne<{ id: number; display_name: string }>(
+      `SELECT id, display_name FROM users WHERE id = $1 AND status = 'active'`,
+      [input.performedByUserId],
+      client
+    );
     if (!performer) throw new Error('Nhân viên thực hiện không tồn tại hoặc đã bị khóa.');
 
-    const inv = db
-      .prepare(`SELECT quantity FROM warehouse_inventory WHERE warehouse_id = ? AND fruit_id = ?`)
-      .get(wh.id, fruit.id) as { quantity: number } | undefined;
+    const inv = await queryOne<{ quantity: number }>(
+      `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = $1 AND fruit_id = $2`,
+      [wh.id, fruit.id],
+      client
+    );
 
     const currentStock = inv?.quantity ?? 0;
     const enforceStock = !createdNow && fruit.stock_managed === 1;
@@ -494,7 +531,7 @@ export function executeExportTransaction(input: ExportInput) {
 
     const txDate = input.transactionDate ? new Date(input.transactionDate).toISOString() : nowIso();
     const vnDate = toVnDate(txDate);
-    const code = generateTxCode(vnDate);
+    const code = await generateTxCode(vnDate, client);
     const createdAt = nowIso();
 
     const fallbackCost = explicitCost ?? fruit.default_cost_price;
@@ -502,12 +539,21 @@ export function executeExportTransaction(input: ExportInput) {
     let totalCost = 0;
 
     if (consumeQty > 0) {
-      const fifo = consumeFifoBatches(wh.id, fruit.id, consumeQty, fallbackCost, createdAt);
+      const fifo = await consumeFifoBatches(
+        wh.id,
+        fruit.id,
+        consumeQty,
+        fallbackCost,
+        createdAt,
+        client
+      );
       totalCost += fifo.totalCost;
-      db.prepare(
-        `UPDATE warehouse_inventory SET quantity = MAX(0, quantity - ?), updated_at = ?
-         WHERE warehouse_id = ? AND fruit_id = ?`
-      ).run(consumeQty, createdAt, wh.id, fruit.id);
+      await execute(
+        `UPDATE warehouse_inventory SET quantity = GREATEST(0, quantity - $1), updated_at = $2
+         WHERE warehouse_id = $3 AND fruit_id = $4`,
+        [consumeQty, createdAt, wh.id, fruit.id],
+        client
+      );
     }
 
     const untrackedRemainder = input.quantity - consumeQty;
@@ -519,16 +565,15 @@ export function executeExportTransaction(input: ExportInput) {
     const totalProfit = totalRevenue - totalCost;
     const avgUnitCost = totalCost / input.quantity;
 
-    const txInfo = db
-      .prepare(
-        `INSERT INTO transactions (
-           code, type, source_warehouse_id, target_warehouse_id,
-           performed_by_user_id, created_by_user_id, total_quantity,
-           total_revenue, total_cost, total_profit,
-           transaction_date, vn_date, note, status, idempotency_key, created_at
-         ) VALUES (?, 'export', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)`
-      )
-      .run(
+    const txRow = await queryOne<{ id: number }>(
+      `INSERT INTO transactions (
+         code, type, source_warehouse_id, target_warehouse_id,
+         performed_by_user_id, created_by_user_id, total_quantity,
+         total_revenue, total_cost, total_profit,
+         transaction_date, vn_date, note, status, idempotency_key, created_at
+       ) VALUES ($1, 'export', $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'completed', $12, $13)
+       RETURNING id`,
+      [
         code,
         wh.id,
         input.performedByUserId,
@@ -541,39 +586,45 @@ export function executeExportTransaction(input: ExportInput) {
         vnDate,
         input.note || '',
         input.idempotencyKey || null,
-        createdAt
-      );
+        createdAt,
+      ],
+      client
+    );
 
-    const txId = Number(txInfo.lastInsertRowid);
+    const txId = Number(txRow!.id);
 
-    db.prepare(
+    await execute(
       `INSERT INTO transaction_items (
          transaction_id, fruit_id, quantity, unit_cost, unit_sale_price,
          line_revenue, line_cost, line_profit, track_stock
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      txId,
-      fruit.id,
-      input.quantity,
-      avgUnitCost,
-      input.unitSalePrice,
-      totalRevenue,
-      totalCost,
-      totalProfit,
-      enforceStock ? 1 : 0
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        txId,
+        fruit.id,
+        input.quantity,
+        avgUnitCost,
+        input.unitSalePrice,
+        totalRevenue,
+        totalCost,
+        totalProfit,
+        enforceStock ? 1 : 0,
+      ],
+      client
     );
 
     if (input.billImageUrl) {
-      db.prepare(
+      await execute(
         `INSERT INTO transaction_bills (transaction_id, image_url, original_filename, uploaded_by_user_id, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
-        txId,
-        input.billImageUrl,
-        input.billFilename || 'bill-ban.png',
-        input.createdByUserId,
-        input.note || '',
-        createdAt
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          txId,
+          input.billImageUrl,
+          input.billFilename || 'bill-ban.png',
+          input.createdByUserId,
+          input.note || '',
+          createdAt,
+        ],
+        client
       );
     }
 
@@ -581,12 +632,13 @@ export function executeExportTransaction(input: ExportInput) {
       fruit.product_type === 'skin' && fruit.skin_name
         ? `${fruit.name} (${fruit.skin_name})`
         : fruit.name;
-    addAuditLog(
+    await addAuditLog(
       input.createdByUserId,
       'EXPORT_SALE',
       'transaction',
       code,
-      `Xuất bán ${input.quantity} ${label} từ ${wh.name}`
+      `Xuất bán ${input.quantity} ${label} từ ${wh.name}`,
+      client
     );
 
     return {
@@ -601,7 +653,7 @@ export function executeExportTransaction(input: ExportInput) {
   });
 }
 
-export function executeTransferTransaction(input: TransferInput) {
+export async function executeTransferTransaction(input: TransferInput) {
   if (!Number.isInteger(input.quantity) || input.quantity <= 0) {
     throw new Error('Số lượng chuyển kho phải là số nguyên dương.');
   }
@@ -609,23 +661,27 @@ export function executeTransferTransaction(input: TransferInput) {
     throw new Error('Kho nguồn và kho đích phải khác nhau.');
   }
 
-  return runInImmediateTx(() => {
-    const dupId = checkIdempotency(input.idempotencyKey);
+  return withLockedTransaction(async (client) => {
+    const dupId = await checkIdempotency(input.idempotencyKey, client);
     if (dupId !== null) {
       return { transactionId: dupId, deduplicated: true, fruitCreated: false };
     }
 
-    const sourceWh = db
-      .prepare(`SELECT id, name FROM warehouses WHERE id = ? AND status = 'active'`)
-      .get(input.sourceWarehouseId) as { id: number; name: string } | undefined;
+    const sourceWh = await queryOne<{ id: number; name: string }>(
+      `SELECT id, name FROM warehouses WHERE id = $1 AND status = 'active'`,
+      [input.sourceWarehouseId],
+      client
+    );
     if (!sourceWh) throw new Error('Kho nguồn không tồn tại hoặc đã ngừng hoạt động.');
 
-    const targetWh = db
-      .prepare(`SELECT id, name FROM warehouses WHERE id = ? AND status = 'active'`)
-      .get(input.targetWarehouseId) as { id: number; name: string } | undefined;
+    const targetWh = await queryOne<{ id: number; name: string }>(
+      `SELECT id, name FROM warehouses WHERE id = $1 AND status = 'active'`,
+      [input.targetWarehouseId],
+      client
+    );
     if (!targetWh) throw new Error('Kho đích không tồn tại hoặc đã ngừng hoạt động.');
 
-    const { fruit } = resolveOrCreateFruit(
+    const { fruit } = await resolveOrCreateFruit(
       {
         fruitId: input.fruitId,
         fruitName: input.fruitName,
@@ -634,12 +690,15 @@ export function executeTransferTransaction(input: TransferInput) {
         skinName: input.skinName,
       },
       'transfer',
-      false
+      false,
+      client
     );
 
-    const inv = db
-      .prepare(`SELECT quantity FROM warehouse_inventory WHERE warehouse_id = ? AND fruit_id = ?`)
-      .get(sourceWh.id, fruit.id) as { quantity: number } | undefined;
+    const inv = await queryOne<{ quantity: number }>(
+      `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = $1 AND fruit_id = $2`,
+      [sourceWh.id, fruit.id],
+      client
+    );
 
     const currentStock = inv?.quantity ?? 0;
     if (currentStock < input.quantity) {
@@ -650,39 +709,43 @@ export function executeTransferTransaction(input: TransferInput) {
 
     const txDate = input.transactionDate ? new Date(input.transactionDate).toISOString() : nowIso();
     const vnDate = toVnDate(txDate);
-    const code = generateTxCode(vnDate);
+    const code = await generateTxCode(vnDate, client);
     const createdAt = nowIso();
 
-    const { totalCost, consumedBatches } = consumeFifoBatches(
+    const { totalCost, consumedBatches } = await consumeFifoBatches(
       sourceWh.id,
       fruit.id,
       input.quantity,
       fruit.default_cost_price,
-      createdAt
+      createdAt,
+      client
     );
 
-    db.prepare(
-      `UPDATE warehouse_inventory SET quantity = quantity - ?, updated_at = ?
-       WHERE warehouse_id = ? AND fruit_id = ?`
-    ).run(input.quantity, createdAt, sourceWh.id, fruit.id);
+    await execute(
+      `UPDATE warehouse_inventory SET quantity = quantity - $1, updated_at = $2
+       WHERE warehouse_id = $3 AND fruit_id = $4`,
+      [input.quantity, createdAt, sourceWh.id, fruit.id],
+      client
+    );
 
-    db.prepare(
+    await execute(
       `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(warehouse_id, fruit_id)
-       DO UPDATE SET quantity = quantity + excluded.quantity, updated_at = excluded.updated_at`
-    ).run(targetWh.id, fruit.id, input.quantity, createdAt);
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (warehouse_id, fruit_id)
+       DO UPDATE SET quantity = warehouse_inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at`,
+      [targetWh.id, fruit.id, input.quantity, createdAt],
+      client
+    );
 
-    const txInfo = db
-      .prepare(
-        `INSERT INTO transactions (
-           code, type, source_warehouse_id, target_warehouse_id,
-           performed_by_user_id, created_by_user_id, total_quantity,
-           total_revenue, total_cost, total_profit,
-           transaction_date, vn_date, note, status, idempotency_key, created_at
-         ) VALUES (?, 'transfer', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, 'completed', ?, ?)`
-      )
-      .run(
+    const txRow = await queryOne<{ id: number }>(
+      `INSERT INTO transactions (
+         code, type, source_warehouse_id, target_warehouse_id,
+         performed_by_user_id, created_by_user_id, total_quantity,
+         total_revenue, total_cost, total_profit,
+         transaction_date, vn_date, note, status, idempotency_key, created_at
+       ) VALUES ($1, 'transfer', $2, $3, $4, $5, $6, 0, 0, 0, $7, $8, $9, 'completed', $10, $11)
+       RETURNING id`,
+      [
         code,
         sourceWh.id,
         targetWh.id,
@@ -693,47 +756,46 @@ export function executeTransferTransaction(input: TransferInput) {
         vnDate,
         input.note || '',
         input.idempotencyKey || null,
-        createdAt
-      );
-
-    const txId = Number(txInfo.lastInsertRowid);
-
-    const insertBatch = db.prepare(
-      `INSERT INTO inventory_batches (
-         warehouse_id, fruit_id, initial_quantity, remaining_quantity,
-         unit_cost, source_transaction_id, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        createdAt,
+      ],
+      client
     );
+
+    const txId = Number(txRow!.id);
+
     for (const b of consumedBatches) {
-      insertBatch.run(
-        targetWh.id,
-        fruit.id,
-        b.quantity,
-        b.quantity,
-        b.unitCost,
-        txId,
-        b.createdAt
+      await execute(
+        `INSERT INTO inventory_batches (
+           warehouse_id, fruit_id, initial_quantity, remaining_quantity,
+           unit_cost, source_transaction_id, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [targetWh.id, fruit.id, b.quantity, b.quantity, b.unitCost, txId, b.createdAt],
+        client
       );
     }
 
-    db.prepare(
+    await execute(
       `INSERT INTO transaction_items (
          transaction_id, fruit_id, quantity, unit_cost, unit_sale_price,
          line_revenue, line_cost, line_profit, track_stock
-       ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 1)`
-    ).run(txId, fruit.id, input.quantity, totalCost / input.quantity, fruit.sale_price);
+       ) VALUES ($1, $2, $3, $4, $5, 0, 0, 0, 1)`,
+      [txId, fruit.id, input.quantity, totalCost / input.quantity, fruit.sale_price],
+      client
+    );
 
     if (input.billImageUrl) {
-      db.prepare(
+      await execute(
         `INSERT INTO transaction_bills (transaction_id, image_url, original_filename, uploaded_by_user_id, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
-        txId,
-        input.billImageUrl,
-        input.billFilename || 'bill-chuyen-kho.png',
-        input.createdByUserId,
-        input.note || '',
-        createdAt
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          txId,
+          input.billImageUrl,
+          input.billFilename || 'bill-chuyen-kho.png',
+          input.createdByUserId,
+          input.note || '',
+          createdAt,
+        ],
+        client
       );
     }
 
@@ -741,26 +803,29 @@ export function executeTransferTransaction(input: TransferInput) {
       fruit.product_type === 'skin' && fruit.skin_name
         ? `${fruit.name} (${fruit.skin_name})`
         : fruit.name;
-    addAuditLog(
+    await addAuditLog(
       input.createdByUserId,
       'TRANSFER_STOCK',
       'transaction',
       code,
-      `Chuyển ${input.quantity} ${label} từ ${sourceWh.name} sang ${targetWh.name}`
+      `Chuyển ${input.quantity} ${label} từ ${sourceWh.name} sang ${targetWh.name}`,
+      client
     );
 
-    addSystemNotification(
+    await addSystemNotification(
       input.createdByUserId,
       'Chuyển kho nội bộ',
       `Đã chuyển ${input.quantity} ${label} từ ${sourceWh.name} sang ${targetWh.name}.`,
-      'transaction'
+      'transaction',
+      null,
+      client
     );
 
     return { transactionId: txId, code, deduplicated: false, fruitCreated: false };
   });
 }
 
-export function executeAdjustmentTransaction(input: AdjustmentInput) {
+export async function executeAdjustmentTransaction(input: AdjustmentInput) {
   if (!Number.isInteger(input.deltaQuantity) || input.deltaQuantity === 0) {
     throw new Error('Số lượng điều chỉnh phải là số nguyên khác 0.');
   }
@@ -768,18 +833,20 @@ export function executeAdjustmentTransaction(input: AdjustmentInput) {
     throw new Error('Giao dịch điều chỉnh bắt buộc phải ghi rõ lý do.');
   }
 
-  return runInImmediateTx(() => {
-    const dupId = checkIdempotency(input.idempotencyKey);
+  return withLockedTransaction(async (client) => {
+    const dupId = await checkIdempotency(input.idempotencyKey, client);
     if (dupId !== null) {
       return { transactionId: dupId, deduplicated: true, fruitCreated: false };
     }
 
-    const wh = db
-      .prepare(`SELECT id, name FROM warehouses WHERE id = ? AND status = 'active'`)
-      .get(input.warehouseId) as { id: number; name: string } | undefined;
+    const wh = await queryOne<{ id: number; name: string }>(
+      `SELECT id, name FROM warehouses WHERE id = $1 AND status = 'active'`,
+      [input.warehouseId],
+      client
+    );
     if (!wh) throw new Error('Kho điều chỉnh không tồn tại.');
 
-    const { fruit, createdNow } = resolveOrCreateFruit(
+    const { fruit, createdNow } = await resolveOrCreateFruit(
       {
         fruitId: input.fruitId,
         fruitName: input.fruitName,
@@ -790,19 +857,23 @@ export function executeAdjustmentTransaction(input: AdjustmentInput) {
         salePrice: input.salePrice ?? input.unitCost ?? 0,
       },
       'adjustment',
-      input.deltaQuantity > 0
+      input.deltaQuantity > 0,
+      client
     );
 
     if (input.deltaQuantity > 0 && fruit.stock_managed === 0) {
-      db.prepare(`UPDATE fruits SET stock_managed = 1, updated_at = ? WHERE id = ?`).run(
-        nowIso(),
-        fruit.id
+      await execute(
+        `UPDATE fruits SET stock_managed = 1, updated_at = $1 WHERE id = $2`,
+        [nowIso(), fruit.id],
+        client
       );
     }
 
-    const inv = db
-      .prepare(`SELECT quantity FROM warehouse_inventory WHERE warehouse_id = ? AND fruit_id = ?`)
-      .get(wh.id, fruit.id) as { quantity: number } | undefined;
+    const inv = await queryOne<{ quantity: number }>(
+      `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = $1 AND fruit_id = $2`,
+      [wh.id, fruit.id],
+      client
+    );
     const currentStock = inv?.quantity ?? 0;
 
     if (input.deltaQuantity < 0 && currentStock + input.deltaQuantity < 0) {
@@ -811,36 +882,39 @@ export function executeAdjustmentTransaction(input: AdjustmentInput) {
 
     const txDate = input.transactionDate ? new Date(input.transactionDate).toISOString() : nowIso();
     const vnDate = toVnDate(txDate);
-    const code = generateTxCode(vnDate);
+    const code = await generateTxCode(vnDate, client);
     const createdAt = nowIso();
     const absQty = Math.abs(input.deltaQuantity);
     const unitCost = input.unitCost ?? fruit.default_cost_price;
 
     if (input.deltaQuantity > 0) {
-      db.prepare(
+      await execute(
         `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(warehouse_id, fruit_id)
-         DO UPDATE SET quantity = quantity + excluded.quantity, updated_at = excluded.updated_at`
-      ).run(wh.id, fruit.id, absQty, createdAt);
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (warehouse_id, fruit_id)
+         DO UPDATE SET quantity = warehouse_inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at`,
+        [wh.id, fruit.id, absQty, createdAt],
+        client
+      );
     } else {
-      consumeFifoBatches(wh.id, fruit.id, absQty, fruit.default_cost_price, createdAt);
-      db.prepare(
-        `UPDATE warehouse_inventory SET quantity = quantity - ?, updated_at = ?
-         WHERE warehouse_id = ? AND fruit_id = ?`
-      ).run(absQty, createdAt, wh.id, fruit.id);
+      await consumeFifoBatches(wh.id, fruit.id, absQty, fruit.default_cost_price, createdAt, client);
+      await execute(
+        `UPDATE warehouse_inventory SET quantity = quantity - $1, updated_at = $2
+         WHERE warehouse_id = $3 AND fruit_id = $4`,
+        [absQty, createdAt, wh.id, fruit.id],
+        client
+      );
     }
 
-    const txInfo = db
-      .prepare(
-        `INSERT INTO transactions (
-           code, type, source_warehouse_id, target_warehouse_id,
-           performed_by_user_id, created_by_user_id, total_quantity,
-           total_revenue, total_cost, total_profit,
-           transaction_date, vn_date, note, status, idempotency_key, created_at
-         ) VALUES (?, 'adjustment', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, 'completed', ?, ?)`
-      )
-      .run(
+    const txRow = await queryOne<{ id: number }>(
+      `INSERT INTO transactions (
+         code, type, source_warehouse_id, target_warehouse_id,
+         performed_by_user_id, created_by_user_id, total_quantity,
+         total_revenue, total_cost, total_profit,
+         transaction_date, vn_date, note, status, idempotency_key, created_at
+       ) VALUES ($1, 'adjustment', $2, $3, $4, $5, $6, 0, 0, 0, $7, $8, $9, 'completed', $10, $11)
+       RETURNING id`,
+      [
         code,
         input.deltaQuantity < 0 ? wh.id : null,
         input.deltaQuantity > 0 ? wh.id : null,
@@ -851,38 +925,46 @@ export function executeAdjustmentTransaction(input: AdjustmentInput) {
         vnDate,
         input.note.trim(),
         input.idempotencyKey || null,
-        createdAt
-      );
+        createdAt,
+      ],
+      client
+    );
 
-    const txId = Number(txInfo.lastInsertRowid);
+    const txId = Number(txRow!.id);
 
     if (input.deltaQuantity > 0) {
-      db.prepare(
+      await execute(
         `INSERT INTO inventory_batches (
            warehouse_id, fruit_id, initial_quantity, remaining_quantity,
            unit_cost, source_transaction_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(wh.id, fruit.id, absQty, absQty, unitCost, txId, txDate);
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [wh.id, fruit.id, absQty, absQty, unitCost, txId, txDate],
+        client
+      );
     }
 
-    db.prepare(
+    await execute(
       `INSERT INTO transaction_items (
          transaction_id, fruit_id, quantity, unit_cost, unit_sale_price,
          line_revenue, line_cost, line_profit, track_stock
-       ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 1)`
-    ).run(txId, fruit.id, input.deltaQuantity, unitCost, fruit.sale_price);
+       ) VALUES ($1, $2, $3, $4, $5, 0, 0, 0, 1)`,
+      [txId, fruit.id, input.deltaQuantity, unitCost, fruit.sale_price],
+      client
+    );
 
     if (input.billImageUrl) {
-      db.prepare(
+      await execute(
         `INSERT INTO transaction_bills (transaction_id, image_url, original_filename, uploaded_by_user_id, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
-        txId,
-        input.billImageUrl,
-        input.billFilename || 'bill-dieu-chinh.png',
-        input.createdByUserId,
-        input.note.trim(),
-        createdAt
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          txId,
+          input.billImageUrl,
+          input.billFilename || 'bill-dieu-chinh.png',
+          input.createdByUserId,
+          input.note.trim(),
+          createdAt,
+        ],
+        client
       );
     }
 
@@ -890,12 +972,13 @@ export function executeAdjustmentTransaction(input: AdjustmentInput) {
       fruit.product_type === 'skin' && fruit.skin_name
         ? `${fruit.name} (${fruit.skin_name})`
         : fruit.name;
-    addAuditLog(
+    await addAuditLog(
       input.createdByUserId,
       'ADJUST_STOCK',
       'transaction',
       code,
-      `Điều chỉnh ${input.deltaQuantity > 0 ? '+' : ''}${input.deltaQuantity} ${label} tại ${wh.name}: ${input.note.trim()}`
+      `Điều chỉnh ${input.deltaQuantity > 0 ? '+' : ''}${input.deltaQuantity} ${label} tại ${wh.name}: ${input.note.trim()}`,
+      client
     );
 
     return { transactionId: txId, code, deduplicated: false, fruitCreated: createdNow };
@@ -904,60 +987,31 @@ export function executeAdjustmentTransaction(input: AdjustmentInput) {
 
 /**
  * Chronologically rebuilds inventory_batches, warehouse_inventory, and FIFO COGS/profit
- * across all completed transactions. Must run inside BEGIN IMMEDIATE.
+ * across all completed transactions. Must run inside a locked transaction.
  */
-export function rebuildInventoryFromLedger() {
-  db.exec(`DELETE FROM inventory_batches;`);
-  db.exec(`DELETE FROM warehouse_inventory;`);
+export async function rebuildInventoryFromLedger(client: PoolClient): Promise<void> {
+  await execute(`DELETE FROM inventory_batches`, [], client);
+  await execute(`DELETE FROM warehouse_inventory`, [], client);
 
   const now = nowIso();
-  const completedTxs = db
-    .prepare(
-      `SELECT id, code, type, source_warehouse_id, target_warehouse_id, transaction_date
-       FROM transactions
-       WHERE COALESCE(status, 'completed') = 'completed'
-       ORDER BY transaction_date ASC, id ASC`
-    )
-    .all() as Array<{
+  const completedTxs = await query<{
     id: number;
     code: string;
     type: 'import' | 'export' | 'transfer' | 'adjustment';
     source_warehouse_id: number | null;
     target_warehouse_id: number | null;
     transaction_date: string;
-  }>;
-
-  const getItemsStmt = db.prepare(
-    `SELECT ti.id, ti.fruit_id, ti.quantity, ti.unit_cost, ti.unit_sale_price, ti.track_stock,
-            f.name AS fruit_name, f.default_cost_price, f.deleted_at
-     FROM transaction_items ti
-     JOIN fruits f ON f.id = ti.fruit_id
-     WHERE ti.transaction_id = ?
-     ORDER BY ti.id ASC`
-  );
-
-  const getStockStmt = db.prepare(
-    `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = ? AND fruit_id = ?`
-  );
-  const upsertStockStmt = db.prepare(
-    `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(warehouse_id, fruit_id)
-     DO UPDATE SET quantity = quantity + excluded.quantity, updated_at = excluded.updated_at`
-  );
-  const decStockStmt = db.prepare(
-    `UPDATE warehouse_inventory SET quantity = MAX(0, quantity - ?), updated_at = ?
-     WHERE warehouse_id = ? AND fruit_id = ?`
-  );
-  const insertBatchStmt = db.prepare(
-    `INSERT INTO inventory_batches (
-       warehouse_id, fruit_id, initial_quantity, remaining_quantity,
-       unit_cost, source_transaction_id, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  }>(
+    `SELECT id, code, type, source_warehouse_id, target_warehouse_id, transaction_date
+     FROM transactions
+     WHERE COALESCE(status, 'completed') = 'completed'
+     ORDER BY transaction_date ASC, id ASC`,
+    [],
+    client
   );
 
   for (const tx of completedTxs) {
-    const items = getItemsStmt.all(tx.id) as Array<{
+    const items = await query<{
       id: number;
       fruit_id: number;
       quantity: number;
@@ -967,7 +1021,16 @@ export function rebuildInventoryFromLedger() {
       fruit_name: string;
       default_cost_price: number;
       deleted_at: string | null;
-    }>;
+    }>(
+      `SELECT ti.id, ti.fruit_id, ti.quantity, ti.unit_cost, ti.unit_sale_price, ti.track_stock,
+              f.name AS fruit_name, f.default_cost_price, f.deleted_at
+       FROM transaction_items ti
+       JOIN fruits f ON f.id = ti.fruit_id
+       WHERE ti.transaction_id = $1
+       ORDER BY ti.id ASC`,
+      [tx.id],
+      client
+    );
 
     let txTotalQty = 0;
     let txTotalRev = 0;
@@ -982,27 +1045,39 @@ export function rebuildInventoryFromLedger() {
       if (tx.type === 'import') {
         const whId = tx.target_warehouse_id;
         if (!whId) continue;
-        insertBatchStmt.run(
-          whId,
-          item.fruit_id,
-          item.quantity,
-          item.quantity,
-          item.unit_cost,
-          tx.id,
-          tx.transaction_date
+        await execute(
+          `INSERT INTO inventory_batches (
+             warehouse_id, fruit_id, initial_quantity, remaining_quantity,
+             unit_cost, source_transaction_id, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [whId, item.fruit_id, item.quantity, item.quantity, item.unit_cost, tx.id, tx.transaction_date],
+          client
         );
-        upsertStockStmt.run(whId, item.fruit_id, item.quantity, now);
+        await execute(
+          `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (warehouse_id, fruit_id)
+           DO UPDATE SET quantity = warehouse_inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at`,
+          [whId, item.fruit_id, item.quantity, now],
+          client
+        );
 
         const lineCost = item.quantity * item.unit_cost;
         txTotalQty += item.quantity;
         txTotalCost += lineCost;
-        db.prepare(
-          `UPDATE transaction_items SET line_revenue = 0, line_cost = ?, line_profit = 0 WHERE id = ?`
-        ).run(lineCost, item.id);
+        await execute(
+          `UPDATE transaction_items SET line_revenue = 0, line_cost = $1, line_profit = 0 WHERE id = $2`,
+          [lineCost, item.id],
+          client
+        );
       } else if (tx.type === 'export') {
         const whId = tx.source_warehouse_id;
         if (!whId) continue;
-        const stockRow = getStockStmt.get(whId, item.fruit_id) as { quantity: number } | undefined;
+        const stockRow = await queryOne<{ quantity: number }>(
+          `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = $1 AND fruit_id = $2`,
+          [whId, item.fruit_id],
+          client
+        );
         const currentStock = stockRow?.quantity ?? 0;
 
         if (item.track_stock === 1 && currentStock < item.quantity) {
@@ -1015,15 +1090,21 @@ export function rebuildInventoryFromLedger() {
           item.track_stock === 1 ? item.quantity : Math.min(currentStock, item.quantity);
         let lineCost = 0;
         if (consumeQty > 0) {
-          const fifo = consumeFifoBatches(
+          const fifo = await consumeFifoBatches(
             whId,
             item.fruit_id,
             consumeQty,
             item.unit_cost || item.default_cost_price,
-            tx.transaction_date
+            tx.transaction_date,
+            client
           );
           lineCost += fifo.totalCost;
-          decStockStmt.run(consumeQty, now, whId, item.fruit_id);
+          await execute(
+            `UPDATE warehouse_inventory SET quantity = GREATEST(0, quantity - $1), updated_at = $2
+             WHERE warehouse_id = $3 AND fruit_id = $4`,
+            [consumeQty, now, whId, item.fruit_id],
+            client
+          );
         }
         const rem = item.quantity - consumeQty;
         if (rem > 0) {
@@ -1039,16 +1120,22 @@ export function rebuildInventoryFromLedger() {
         txTotalCost += lineCost;
         txTotalProfit += lineProfit;
 
-        db.prepare(
+        await execute(
           `UPDATE transaction_items
-           SET unit_cost = ?, line_revenue = ?, line_cost = ?, line_profit = ?
-           WHERE id = ?`
-        ).run(avgUnitCost, lineRev, lineCost, lineProfit, item.id);
+           SET unit_cost = $1, line_revenue = $2, line_cost = $3, line_profit = $4
+           WHERE id = $5`,
+          [avgUnitCost, lineRev, lineCost, lineProfit, item.id],
+          client
+        );
       } else if (tx.type === 'transfer') {
         const srcId = tx.source_warehouse_id;
         const dstId = tx.target_warehouse_id;
         if (!srcId || !dstId) continue;
-        const stockRow = getStockStmt.get(srcId, item.fruit_id) as { quantity: number } | undefined;
+        const stockRow = await queryOne<{ quantity: number }>(
+          `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = $1 AND fruit_id = $2`,
+          [srcId, item.fruit_id],
+          client
+        );
         const currentStock = stockRow?.quantity ?? 0;
         if (currentStock < item.quantity) {
           throw new Error(
@@ -1056,115 +1143,155 @@ export function rebuildInventoryFromLedger() {
           );
         }
 
-        const { consumedBatches } = consumeFifoBatches(
+        const { consumedBatches } = await consumeFifoBatches(
           srcId,
           item.fruit_id,
           item.quantity,
           item.unit_cost || item.default_cost_price,
-          tx.transaction_date
+          tx.transaction_date,
+          client
         );
-        decStockStmt.run(item.quantity, now, srcId, item.fruit_id);
-        upsertStockStmt.run(dstId, item.fruit_id, item.quantity, now);
+        await execute(
+          `UPDATE warehouse_inventory SET quantity = GREATEST(0, quantity - $1), updated_at = $2
+           WHERE warehouse_id = $3 AND fruit_id = $4`,
+          [item.quantity, now, srcId, item.fruit_id],
+          client
+        );
+        await execute(
+          `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (warehouse_id, fruit_id)
+           DO UPDATE SET quantity = warehouse_inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at`,
+          [dstId, item.fruit_id, item.quantity, now],
+          client
+        );
 
         for (const b of consumedBatches) {
-          insertBatchStmt.run(
-            dstId,
-            item.fruit_id,
-            b.quantity,
-            b.quantity,
-            b.unitCost,
-            tx.id,
-            b.createdAt
+          await execute(
+            `INSERT INTO inventory_batches (
+               warehouse_id, fruit_id, initial_quantity, remaining_quantity,
+               unit_cost, source_transaction_id, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [dstId, item.fruit_id, b.quantity, b.quantity, b.unitCost, tx.id, b.createdAt],
+            client
           );
         }
         txTotalQty += item.quantity;
       } else if (tx.type === 'adjustment') {
         if (item.quantity > 0 && tx.target_warehouse_id) {
-          upsertStockStmt.run(tx.target_warehouse_id, item.fruit_id, item.quantity, now);
-          insertBatchStmt.run(
-            tx.target_warehouse_id,
-            item.fruit_id,
-            item.quantity,
-            item.quantity,
-            item.unit_cost,
-            tx.id,
-            tx.transaction_date
+          await execute(
+            `INSERT INTO warehouse_inventory (warehouse_id, fruit_id, quantity, updated_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (warehouse_id, fruit_id)
+             DO UPDATE SET quantity = warehouse_inventory.quantity + EXCLUDED.quantity, updated_at = EXCLUDED.updated_at`,
+            [tx.target_warehouse_id, item.fruit_id, item.quantity, now],
+            client
+          );
+          await execute(
+            `INSERT INTO inventory_batches (
+               warehouse_id, fruit_id, initial_quantity, remaining_quantity,
+               unit_cost, source_transaction_id, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              tx.target_warehouse_id,
+              item.fruit_id,
+              item.quantity,
+              item.quantity,
+              item.unit_cost,
+              tx.id,
+              tx.transaction_date,
+            ],
+            client
           );
         } else if (item.quantity < 0 && tx.source_warehouse_id) {
           const absQty = Math.abs(item.quantity);
-          const stockRow = getStockStmt.get(tx.source_warehouse_id, item.fruit_id) as
-            | { quantity: number }
-            | undefined;
+          const stockRow = await queryOne<{ quantity: number }>(
+            `SELECT quantity FROM warehouse_inventory WHERE warehouse_id = $1 AND fruit_id = $2`,
+            [tx.source_warehouse_id, item.fruit_id],
+            client
+          );
           const currentStock = stockRow?.quantity ?? 0;
           if (currentStock < absQty) {
             throw new Error(
               `Không thể chỉnh sửa/hủy vì giao dịch điều chỉnh ${tx.code} (${item.fruit_name}) sẽ làm tồn kho âm.`
             );
           }
-          consumeFifoBatches(
+          await consumeFifoBatches(
             tx.source_warehouse_id,
             item.fruit_id,
             absQty,
             item.default_cost_price,
-            tx.transaction_date
+            tx.transaction_date,
+            client
           );
-          decStockStmt.run(absQty, now, tx.source_warehouse_id, item.fruit_id);
+          await execute(
+            `UPDATE warehouse_inventory SET quantity = GREATEST(0, quantity - $1), updated_at = $2
+             WHERE warehouse_id = $3 AND fruit_id = $4`,
+            [absQty, now, tx.source_warehouse_id, item.fruit_id],
+            client
+          );
         }
         txTotalQty += item.quantity;
       }
     }
 
     if (items.some((i) => !i.deleted_at)) {
-      db.prepare(
+      await execute(
         `UPDATE transactions
-         SET total_quantity = ?, total_revenue = ?, total_cost = ?, total_profit = ?
-         WHERE id = ?`
-      ).run(txTotalQty, txTotalRev, txTotalCost, txTotalProfit, tx.id);
+         SET total_quantity = $1, total_revenue = $2, total_cost = $3, total_profit = $4
+         WHERE id = $5`,
+        [txTotalQty, txTotalRev, txTotalCost, txTotalProfit, tx.id],
+        client
+      );
     }
   }
 }
 
-export function editTransactionAndRecalculate(
+export async function editTransactionAndRecalculate(
   txId: number,
   adminUserId: number,
   input: EditTransactionInput
 ) {
-  return runInImmediateTx(() => {
-    const tx = db
-      .prepare(
-        `SELECT id, code, type, source_warehouse_id, target_warehouse_id,
-                performed_by_user_id, transaction_date, note, status
-         FROM transactions WHERE id = ?`
-      )
-      .get(txId) as
-      | {
-          id: number;
-          code: string;
-          type: 'import' | 'export' | 'transfer' | 'adjustment';
-          source_warehouse_id: number | null;
-          target_warehouse_id: number | null;
-          performed_by_user_id: number;
-          transaction_date: string;
-          note: string;
-          status: string;
-        }
-      | undefined;
+  return withLockedTransaction(async (client) => {
+    const tx = await queryOne<{
+      id: number;
+      code: string;
+      type: 'import' | 'export' | 'transfer' | 'adjustment';
+      source_warehouse_id: number | null;
+      target_warehouse_id: number | null;
+      performed_by_user_id: number;
+      transaction_date: string;
+      note: string;
+      status: string;
+    }>(
+      `SELECT id, code, type, source_warehouse_id, target_warehouse_id,
+              performed_by_user_id, transaction_date, note, status
+       FROM transactions WHERE id = $1`,
+      [txId],
+      client
+    );
 
     if (!tx) throw new Error('Không tìm thấy giao dịch.');
     if (tx.status === 'cancelled') {
       throw new Error('Không thể sửa giao dịch đã hủy.');
     }
 
-    const item = db
-      .prepare(`SELECT id, fruit_id, quantity, unit_cost, unit_sale_price FROM transaction_items WHERE transaction_id = ? LIMIT 1`)
-      .get(txId) as
-      | { id: number; fruit_id: number; quantity: number; unit_cost: number; unit_sale_price: number }
-      | undefined;
+    const item = await queryOne<{
+      id: number;
+      fruit_id: number;
+      quantity: number;
+      unit_cost: number;
+      unit_sale_price: number;
+    }>(
+      `SELECT id, fruit_id, quantity, unit_cost, unit_sale_price FROM transaction_items WHERE transaction_id = $1 LIMIT 1`,
+      [txId],
+      client
+    );
     if (!item) throw new Error('Dữ liệu sản phẩm của giao dịch không tồn tại.');
 
     let nextFruitId = item.fruit_id;
     if (input.fruitId || input.fruitName) {
-      const { fruit } = resolveOrCreateFruit(
+      const { fruit } = await resolveOrCreateFruit(
         {
           fruitId: input.fruitId,
           fruitName: input.fruitName,
@@ -1175,7 +1302,8 @@ export function editTransactionAndRecalculate(
           salePrice: input.unitSalePrice ?? item.unit_sale_price,
         },
         tx.type,
-        tx.type !== 'transfer'
+        tx.type !== 'transfer',
+        client
       );
       nextFruitId = fruit.id;
     }
@@ -1219,42 +1347,49 @@ export function editTransactionAndRecalculate(
     const nextNote = input.note !== undefined ? String(input.note).trim() : tx.note;
     const now = nowIso();
 
-    db.prepare(
+    await execute(
       `UPDATE transactions
-       SET source_warehouse_id = ?, target_warehouse_id = ?, performed_by_user_id = ?,
-           transaction_date = ?, vn_date = ?, note = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(nextSourceWh, nextTargetWh, nextPerformer, nextTxDate, nextVnDate, nextNote, now, txId);
+       SET source_warehouse_id = $1, target_warehouse_id = $2, performed_by_user_id = $3,
+           transaction_date = $4, vn_date = $5, note = $6, updated_at = $7
+       WHERE id = $8`,
+      [nextSourceWh, nextTargetWh, nextPerformer, nextTxDate, nextVnDate, nextNote, now, txId],
+      client
+    );
 
-    db.prepare(
+    await execute(
       `UPDATE transaction_items
-       SET fruit_id = ?, quantity = ?, unit_cost = ?, unit_sale_price = ?
-       WHERE id = ?`
-    ).run(nextFruitId, nextQty, nextUnitCost, nextUnitSale, item.id);
+       SET fruit_id = $1, quantity = $2, unit_cost = $3, unit_sale_price = $4
+       WHERE id = $5`,
+      [nextFruitId, nextQty, nextUnitCost, nextUnitSale, item.id],
+      client
+    );
 
-    rebuildInventoryFromLedger();
+    await rebuildInventoryFromLedger(client);
 
-    addAuditLog(
+    await addAuditLog(
       adminUserId,
       'UPDATE_TRANSACTION',
       'transaction',
       tx.code,
-      `Cập nhật giao dịch ${tx.code} (SL: ${nextQty}) và tính lại tồn kho FIFO`
+      `Cập nhật giao dịch ${tx.code} (SL: ${nextQty}) và tính lại tồn kho FIFO`,
+      client
     );
 
     return { ok: true, code: tx.code };
   });
 }
 
-export function cancelTransactionAndRecalculate(
+export async function cancelTransactionAndRecalculate(
   txId: number,
   adminUserId: number,
   reason?: string
 ) {
-  return runInImmediateTx(() => {
-    const tx = db
-      .prepare(`SELECT id, code, note, status FROM transactions WHERE id = ?`)
-      .get(txId) as { id: number; code: string; note: string; status: string } | undefined;
+  return withLockedTransaction(async (client) => {
+    const tx = await queryOne<{ id: number; code: string; note: string; status: string }>(
+      `SELECT id, code, note, status FROM transactions WHERE id = $1`,
+      [txId],
+      client
+    );
 
     if (!tx) throw new Error('Không tìm thấy giao dịch.');
     if (tx.status === 'cancelled') {
@@ -1270,18 +1405,21 @@ export function cancelTransactionAndRecalculate(
         ? `${tx.note} · [Đã hủy]`
         : '[Đã hủy]';
 
-    db.prepare(
-      `UPDATE transactions SET status = 'cancelled', note = ?, updated_at = ? WHERE id = ?`
-    ).run(updatedNote, nowIso(), txId);
+    await execute(
+      `UPDATE transactions SET status = 'cancelled', note = $1, updated_at = $2 WHERE id = $3`,
+      [updatedNote, nowIso(), txId],
+      client
+    );
 
-    rebuildInventoryFromLedger();
+    await rebuildInventoryFromLedger(client);
 
-    addAuditLog(
+    await addAuditLog(
       adminUserId,
       'CANCEL_TRANSACTION',
       'transaction',
       tx.code,
-      `Hủy giao dịch ${tx.code} và tính lại tồn kho chính xác${cleanReason ? `: ${cleanReason}` : ''}`
+      `Hủy giao dịch ${tx.code} và tính lại tồn kho chính xác${cleanReason ? `: ${cleanReason}` : ''}`,
+      client
     );
 
     return { ok: true, code: tx.code };
