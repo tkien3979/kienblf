@@ -9,6 +9,27 @@ types.setTypeParser(1700, (val: string) => Number(val));
 export const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 
 let poolInstance: Pool | null = null;
+let dbInitialized = false;
+let dbInitPromise: Promise<void> | null = null;
+
+export function hasDatabaseUrl(): boolean {
+  return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
+}
+
+export async function ensureDatabaseInitialized(): Promise<void> {
+  if (dbInitialized) return;
+  if (!dbInitPromise) {
+    dbInitPromise = initDatabase()
+      .then(() => {
+        dbInitialized = true;
+      })
+      .catch((err) => {
+        dbInitPromise = null;
+        throw err;
+      });
+  }
+  return dbInitPromise;
+}
 
 function shouldUseSsl(connectionString: string): boolean {
   try {

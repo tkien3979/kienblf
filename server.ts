@@ -4,16 +4,46 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDatabase, UPLOADS_DIR } from './server/db.ts';
+import { ensureDatabaseInitialized, hasDatabaseUrl, UPLOADS_DIR } from './server/db.ts';
 import { verifyAuthToken, loadActiveUserById } from './server/auth.ts';
 import { registerApiRoutes } from './server/routes.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
-await initDatabase();
+if (hasDatabaseUrl()) {
+  try {
+    await ensureDatabaseInitialized();
+  } catch (err) {
+    console.error('[DB] Không thể khởi tạo PostgreSQL lúc khởi động:', err);
+  }
+} else {
+  console.warn(
+    '[DB] Chưa cấu hình DATABASE_URL — server vẫn khởi động giao diện; các API sẽ trả lỗi 503 cho tới khi cấu hình DATABASE_URL.'
+  );
+}
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+
+app.use('/api', async (_req, res, next) => {
+  if (!hasDatabaseUrl()) {
+    res.status(503).json({
+      error: 'Chưa cấu hình biến môi trường DATABASE_URL cho PostgreSQL (Neon / Render).',
+    });
+    return;
+  }
+  try {
+    await ensureDatabaseInitialized();
+    next();
+  } catch (err) {
+    res.status(503).json({
+      error:
+        err instanceof Error
+          ? `Không thể kết nối PostgreSQL: ${err.message}`
+          : 'Không thể kết nối PostgreSQL.',
+    });
+  }
+});
 
 // Preserve legacy local upload serving if directory exists on disk
 if (fs.existsSync(UPLOADS_DIR)) {
